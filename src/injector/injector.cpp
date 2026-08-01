@@ -1,0 +1,1222 @@
+#define _CRT_RAND_S
+#include "probe_shared.hpp"
+
+#include <TlHelp32.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <cstdint>
+#include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+using namespace isaac_probe;
+
+namespace {
+
+enum class Action {
+    Run,
+    Unload,
+    Status,
+    Arm,
+    Disarm,
+    NewSession,
+    AnalyzePair,
+    SelfTest,
+};
+
+struct Options {
+    Action action = Action::Run;
+    bool action_explicit = false;
+    DWORD pid = 0;
+    ProbeMode mode = ProbeMode::Passive;
+    std::filesystem::path dll_path;
+    std::filesystem::path log_path;
+    std::string peer;
+    std::array<std::uint8_t, 16> session{};
+    bool has_session = false;
+    std::uint32_t ping_count = kDefaultActivePingCount;
+    std::filesystem::path analyze_a;
+    std::filesystem::path analyze_b;
+    unsigned duration_seconds = 30;
+    bool keep_loaded = false;
+};
+
+std::wstring Widen(const std::string& text) {
+    if (text.empty()) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    std::wstring result(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), size);
+    return result;
+}
+
+std::string JsonEscape(const char* text) {
+    std::ostringstream output;
+    if (!text) return {};
+    for (const unsigned char ch : std::string(text)) {
+        switch (ch) {
+        case '"': output << "\\\""; break;
+        case '\\': output << "\\\\"; break;
+        case '\b': output << "\\b"; break;
+        case '\f': output << "\\f"; break;
+        case '\n': output << "\\n"; break;
+        case '\r': output << "\\r"; break;
+        case '\t': output << "\\t"; break;
+        default:
+            if (ch < 0x20) {
+                output << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                       << static_cast<unsigned>(ch) << std::dec;
+            } else {
+                output << static_cast<char>(ch);
+            }
+        }
+    }
+    return output.str();
+}
+
+std::string PrefixHex(const ProbeEvent& event) {
+    std::ostringstream output;
+    const auto length = (std::min)(static_cast<std::size_t>(event.data_length), sizeof(event.prefix));
+    output << std::hex << std::setfill('0');
+    for (std::size_t i = 0; i < length; ++i) output << std::setw(2) << static_cast<unsigned>(event.prefix[i]);
+    return output.str();
+}
+
+void WriteEvent(std::ostream& output, const ProbeEvent& event) {
+    output << "{\"sequence\":" << event.sequence
+           << ",\"qpc\":" << event.qpc
+           << ",\"relatedSequence\":" << event.related_sequence
+           << ",\"type\":\"" << EventTypeName(static_cast<EventType>(event.type)) << "\""
+           << ",\"thread\":" << event.thread_id
+           << ",\"rva\":\"0x" << std::hex << std::uppercase << event.rva << std::dec << "\""
+           << ",\"onlineFrame\":" << event.online_frame
+           << ",\"result\":" << event.result
+           << ",\"channel\":" << event.channel
+           << ",\"reliability\":" << event.reliability
+           << ",\"length\":" << event.data_length
+           << ",\"crc32\":\"0x" << std::hex << std::uppercase << event.crc32 << std::dec << "\""
+           << ",\"relatedCrc32\":\"0x" << std::hex << std::uppercase << event.related_crc32 << std::dec << "\""
+           << ",\"relatedChannel\":" << event.related_channel
+           << ",\"relatedLength\":" << event.related_length
+           << ",\"value0\":" << event.value0
+           << ",\"value1\":" << event.value1
+           << ",\"value2\":" << event.value2
+           << ",\"value3\":" << event.value3
+           << ",\"pointer0\":\"0x" << std::hex << std::uppercase << event.pointer0 << "\""
+           << ",\"pointer1\":\"0x" << event.pointer1 << "\""
+           << ",\"pointer2\":\"0x" << event.pointer2 << std::dec << "\""
+           << ",\"peerA\":\"" << JsonEscape(event.peer_a) << "\""
+           << ",\"peerB\":\"" << JsonEscape(event.peer_b) << "\""
+           << ",\"socket\":\"" << JsonEscape(event.socket_name) << "\""
+           << ",\"prefix\":\"" << PrefixHex(event) << "\"}\n";
+}
+
+bool ParseUnsigned(const std::wstring& text, DWORD& value) {
+    wchar_t* end = nullptr;
+    const unsigned long parsed = wcstoul(text.c_str(), &end, 10);
+    if (!end || *end != L'\0' || parsed == 0) return false;
+    value = static_cast<DWORD>(parsed);
+    return true;
+}
+
+bool ParseSession(const std::wstring& text, std::array<std::uint8_t, 16>& session) {
+    if (text.size() != 32) return false;
+    auto nibble = [](wchar_t value) -> int {
+        if (value >= L'0' && value <= L'9') return value - L'0';
+        if (value >= L'a' && value <= L'f') return value - L'a' + 10;
+        if (value >= L'A' && value <= L'F') return value - L'A' + 10;
+        return -1;
+    };
+    for (std::size_t index = 0; index < session.size(); ++index) {
+        const int high = nibble(text[index * 2]);
+        const int low = nibble(text[index * 2 + 1]);
+        if (high < 0 || low < 0) return false;
+        session[index] = static_cast<std::uint8_t>((high << 4) | low);
+    }
+    return true;
+}
+
+std::string SessionHex(const std::uint8_t* session) {
+    std::ostringstream output;
+    output << std::hex << std::setfill('0');
+    for (std::size_t index = 0; index < 16; ++index) {
+        output << std::setw(2) << static_cast<unsigned>(session[index]);
+    }
+    return output.str();
+}
+
+bool SetAction(Options& options, Action action) {
+    if (options.action_explicit && options.action != action) return false;
+    options.action = action;
+    options.action_explicit = true;
+    return true;
+}
+
+bool ParseOptions(int argc, wchar_t** argv, Options& options) {
+    if (argc == 2 && std::wstring(argv[1]) == L"--self-test") {
+        options.action = Action::SelfTest;
+        options.action_explicit = true;
+        return true;
+    }
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring argument = argv[i];
+        auto require_value = [&](const wchar_t* name) -> const wchar_t* {
+            if (i + 1 >= argc) {
+                std::wcerr << L"missing value for " << name << L"\n";
+                return nullptr;
+            }
+            return argv[++i];
+        };
+        if (argument == L"--pid") {
+            const wchar_t* value = require_value(L"--pid");
+            if (!value || !ParseUnsigned(value, options.pid)) return false;
+        } else if (argument == L"--unload") {
+            const wchar_t* value = require_value(L"--unload");
+            if (!value || !ParseUnsigned(value, options.pid)) return false;
+            if (!SetAction(options, Action::Unload)) return false;
+        } else if (argument == L"--status") {
+            const wchar_t* value = require_value(L"--status");
+            if (!value || !ParseUnsigned(value, options.pid) ||
+                !SetAction(options, Action::Status)) return false;
+        } else if (argument == L"--arm") {
+            const wchar_t* value = require_value(L"--arm");
+            if (!value || !ParseUnsigned(value, options.pid) ||
+                !SetAction(options, Action::Arm)) return false;
+        } else if (argument == L"--disarm") {
+            const wchar_t* value = require_value(L"--disarm");
+            if (!value || !ParseUnsigned(value, options.pid) ||
+                !SetAction(options, Action::Disarm)) return false;
+        } else if (argument == L"--new-session") {
+            if (!SetAction(options, Action::NewSession)) return false;
+        } else if (argument == L"--analyze-pair") {
+            const wchar_t* first = require_value(L"--analyze-pair");
+            if (!first) return false;
+            const wchar_t* second = require_value(L"--analyze-pair");
+            if (!second || !SetAction(options, Action::AnalyzePair)) return false;
+            options.analyze_a = first;
+            options.analyze_b = second;
+        } else if (argument == L"--dll") {
+            const wchar_t* value = require_value(L"--dll");
+            if (!value) return false;
+            options.dll_path = value;
+        } else if (argument == L"--log") {
+            const wchar_t* value = require_value(L"--log");
+            if (!value) return false;
+            options.log_path = value;
+        } else if (argument == L"--mode") {
+            const wchar_t* value = require_value(L"--mode");
+            if (!value) return false;
+            if (std::wstring(value) == L"passive") options.mode = ProbeMode::Passive;
+            else if (std::wstring(value) == L"active") options.mode = ProbeMode::Active;
+            else return false;
+        } else if (argument == L"--peer") {
+            const wchar_t* value = require_value(L"--peer");
+            if (!value) return false;
+            const std::wstring wide = value;
+            const int size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                                 nullptr, 0, nullptr, nullptr);
+            options.peer.resize(static_cast<std::size_t>(size));
+            WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+                                options.peer.data(), size, nullptr, nullptr);
+        } else if (argument == L"--session") {
+            const wchar_t* value = require_value(L"--session");
+            if (!value || !ParseSession(value, options.session)) return false;
+            options.has_session = true;
+        } else if (argument == L"--count") {
+            const wchar_t* value = require_value(L"--count");
+            DWORD parsed = 0;
+            if (!value || !ParseUnsigned(value, parsed) || parsed > kMaxActivePingCount) return false;
+            options.ping_count = parsed;
+        } else if (argument == L"--duration") {
+            const wchar_t* value = require_value(L"--duration");
+            DWORD parsed = 0;
+            if (!value || !ParseUnsigned(value, parsed)) return false;
+            options.duration_seconds = parsed;
+        } else if (argument == L"--keep-loaded") {
+            options.keep_loaded = true;
+        } else {
+            std::wcerr << L"unknown argument: " << argument << L"\n";
+            return false;
+        }
+    }
+    if (options.action == Action::NewSession || options.action == Action::SelfTest) return true;
+    if (options.action == Action::AnalyzePair) return options.has_session &&
+        !options.analyze_a.empty() && !options.analyze_b.empty();
+    if (!options.pid) return false;
+    if ((options.action == Action::Arm || options.action == Action::Disarm) &&
+        !options.has_session) return false;
+    if (options.action == Action::Run && options.mode == ProbeMode::Active) {
+        if (options.peer != "auto" || !options.has_session || options.keep_loaded) {
+            std::wcerr << L"active mode requires --peer auto, --session <32hex>, and automatic unload\n";
+            return false;
+        }
+    }
+    return true;
+}
+
+std::filesystem::path ExecutableDirectory() {
+    wchar_t path[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    return std::filesystem::path(std::wstring(path, length)).parent_path();
+}
+
+bool IsTargetIsaac(HANDLE process) {
+    wchar_t path[MAX_PATH]{};
+    DWORD size = static_cast<DWORD>(std::size(path));
+    if (!QueryFullProcessImageNameW(process, 0, path, &size)) return false;
+    std::filesystem::path image(std::wstring(path, size));
+    return _wcsicmp(image.filename().c_str(), L"isaac-ng.exe") == 0;
+}
+
+HMODULE FindRemoteModule(DWORD pid, const wchar_t* filename) {
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snapshot == INVALID_HANDLE_VALUE) return nullptr;
+    MODULEENTRY32W entry{sizeof(entry)};
+    HMODULE result = nullptr;
+    if (Module32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szModule, filename) == 0) {
+                result = entry.hModule;
+                break;
+            }
+        } while (Module32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return result;
+}
+
+bool InjectDll(HANDLE process, const std::filesystem::path& dll_path) {
+    const std::wstring absolute = std::filesystem::absolute(dll_path).wstring();
+    const SIZE_T bytes = (absolute.size() + 1) * sizeof(wchar_t);
+    void* remote = VirtualAllocEx(process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote) return false;
+    bool success = false;
+    if (WriteProcessMemory(process, remote, absolute.c_str(), bytes, nullptr)) {
+        const auto load_library = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
+        HANDLE thread = CreateRemoteThread(process, nullptr, 0, load_library, remote, 0, nullptr);
+        if (thread) {
+            if (WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0) {
+                DWORD result = 0;
+                success = GetExitCodeThread(thread, &result) && result != 0;
+            }
+            CloseHandle(thread);
+        }
+    }
+    VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+    return success;
+}
+
+std::uint8_t* FindShutdownExport(HMODULE module) {
+    auto* address = reinterpret_cast<std::uint8_t*>(GetProcAddress(module, "ProbeShutdown"));
+    if (!address) {
+        address = reinterpret_cast<std::uint8_t*>(GetProcAddress(module, "_ProbeShutdown@4"));
+    }
+    return address;
+}
+
+bool InvokeShutdown(HANDLE process, DWORD pid, const std::filesystem::path& dll_path) {
+    HMODULE remote_module = FindRemoteModule(pid, L"isaac-sync-probe.dll");
+    if (!remote_module) {
+        std::wcerr << L"probe DLL is not loaded in target\n";
+        return false;
+    }
+    HMODULE local_module = LoadLibraryExW(dll_path.c_str(), nullptr, DONT_RESOLVE_DLL_REFERENCES);
+    if (!local_module) return false;
+    const auto local_export = FindShutdownExport(local_module);
+    if (!local_export) {
+        FreeLibrary(local_module);
+        return false;
+    }
+    const auto delta = local_export - reinterpret_cast<std::uint8_t*>(local_module);
+    const auto remote_export = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+        reinterpret_cast<std::uint8_t*>(remote_module) + delta);
+    HANDLE thread = CreateRemoteThread(process, nullptr, 0, remote_export, nullptr, 0, nullptr);
+    bool success = false;
+    if (thread) {
+        if (WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0) {
+            DWORD exit_code = 1;
+            success = GetExitCodeThread(thread, &exit_code) && exit_code == 0;
+        }
+        CloseHandle(thread);
+    }
+    FreeLibrary(local_module);
+    return success;
+}
+
+const char* ActivePhaseName(ActivePhase phase) {
+    switch (phase) {
+    case ActivePhase::Disabled: return "DISABLED";
+    case ActivePhase::Discovering: return "DISCOVERING";
+    case ActivePhase::ReadyDisarmed: return "READY-DISARMED";
+    case ActivePhase::Handshaking: return "HANDSHAKING";
+    case ActivePhase::Running: return "RUNNING";
+    case ActivePhase::Finishing: return "FINISHING";
+    case ActivePhase::PostObserve: return "POST-OBSERVE";
+    case ActivePhase::Passed: return "PASSED";
+    case ActivePhase::Failed: return "FAILED";
+    default: return "UNKNOWN";
+    }
+}
+
+const char* ActiveFailureName(ActiveFailure failure) {
+    switch (failure) {
+    case ActiveFailure::None: return "none";
+    case ActiveFailure::BackendMismatch: return "backend_mismatch";
+    case ActiveFailure::InterfaceUnavailable: return "interface_unavailable";
+    case ActiveFailure::VtableOwnerMismatch: return "vtable_owner_mismatch";
+    case ActiveFailure::PeerConflict: return "peer_conflict";
+    case ActiveFailure::OriginalChannelConflict: return "original_channel_conflict";
+    case ActiveFailure::OriginalSendFailure: return "original_send_failure";
+    case ActiveFailure::SidecarSendFailure: return "sidecar_send_failure";
+    case ActiveFailure::SidecarReadFailure: return "sidecar_read_failure";
+    case ActiveFailure::PacketSize: return "packet_size";
+    case ActiveFailure::PacketHeader: return "packet_header";
+    case ActiveFailure::PacketPeer: return "packet_peer";
+    case ActiveFailure::PacketInstance: return "packet_instance";
+    case ActiveFailure::PacketSequence: return "packet_sequence";
+    case ActiveFailure::PacketState: return "packet_state";
+    case ActiveFailure::PacketCorrelation: return "packet_correlation";
+    case ActiveFailure::ManualStop: return "manual_stop";
+    case ActiveFailure::ControllerTimeout: return "controller_timeout";
+    default: return "unknown";
+    }
+}
+
+bool OpenExistingShared(DWORD pid, HANDLE& mapping, SharedProbeBuffer*& shared) {
+    wchar_t mapping_name[64]{};
+    BuildMappingName(pid, mapping_name);
+    mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mapping_name);
+    if (!mapping) return false;
+    shared = static_cast<SharedProbeBuffer*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                                           sizeof(SharedProbeBuffer)));
+    if (!shared || shared->magic != kSharedMagic || shared->version != kSharedVersion ||
+        shared->event_size != sizeof(ProbeEvent) || shared->capacity != kEventCapacity) {
+        if (shared) UnmapViewOfFile(shared);
+        CloseHandle(mapping);
+        mapping = nullptr;
+        shared = nullptr;
+        return false;
+    }
+    return true;
+}
+
+void CloseExistingShared(HANDLE mapping, SharedProbeBuffer* shared) {
+    if (shared) UnmapViewOfFile(shared);
+    if (mapping) CloseHandle(mapping);
+}
+
+void PrintActiveStatus(const SharedProbeBuffer& shared) {
+    const auto phase = static_cast<ActivePhase>(shared.active.phase);
+    const auto failure = static_cast<ActiveFailure>(shared.active.failure);
+    const std::uint64_t peer = static_cast<std::uint64_t>(shared.active.remote_peer_low) |
+                               (static_cast<std::uint64_t>(shared.active.remote_peer_high) << 32);
+    std::cout << "probe=" << shared.status << "\n"
+              << "phase=" << ActivePhaseName(phase)
+              << " failure=" << ActiveFailureName(failure)
+              << " status=" << shared.active.status << "\n"
+              << "session=" << SessionHex(shared.active.session_id)
+              << " instance=" << shared.active.instance_id
+              << " peer=" << (peer ? std::to_string(peer) : std::string("none")) << "\n"
+              << "baseline frames/send/recv=" << shared.active.baseline_success_frames << "/"
+              << shared.active.baseline_channel0_sends << "/"
+              << shared.active.baseline_channel0_receives << "\n"
+              << "active frames/send/recv=" << shared.active.active_success_frames << "/"
+              << shared.active.active_channel0_sends << "/"
+              << shared.active.active_channel0_receives
+              << " ping sent/recv=" << shared.active.pings_sent << "/"
+              << shared.active.pings_received << " pong sent/recv=" << shared.active.pongs_sent
+              << "/" << shared.active.pongs_received << " tx/rx="
+              << shared.active.last_tx_sequence << "/" << shared.active.last_rx_sequence << "\n"
+              << "post frames/send/recv=" << shared.active.post_success_frames << "/"
+              << shared.active.post_channel0_sends << "/"
+              << shared.active.post_channel0_receives << " rejects="
+              << shared.active.sidecar_rejects << "\n";
+}
+
+int ControlExisting(const Options& options) {
+    HANDLE mapping = nullptr;
+    SharedProbeBuffer* shared = nullptr;
+    if (!OpenExistingShared(options.pid, mapping, shared)) {
+        std::wcerr << L"probe shared mapping was not found or has an incompatible version\n";
+        return 13;
+    }
+    int result = 0;
+    if (options.action == Action::Status) {
+        PrintActiveStatus(*shared);
+    } else {
+        if (shared->mode != static_cast<std::uint32_t>(ProbeMode::Active) ||
+            !options.has_session ||
+            std::memcmp(shared->active.session_id, options.session.data(), options.session.size()) != 0) {
+            std::wcerr << L"active session code does not match the loaded probe\n";
+            result = 14;
+        } else if (options.action == Action::Arm) {
+            const ActivePhase phase = static_cast<ActivePhase>(
+                InterlockedCompareExchange(&shared->active.phase, 0, 0));
+            if (phase != ActivePhase::ReadyDisarmed) {
+                std::wcerr << L"probe is not READY-DISARMED\n";
+                result = 15;
+            } else {
+                InterlockedExchange(&shared->active.command, static_cast<LONG>(ActiveCommand::Arm));
+                std::wcout << L"arm accepted; the DLL will start on the next frame update\n";
+            }
+        } else if (options.action == Action::Disarm) {
+            InterlockedExchange(&shared->active.command, static_cast<LONG>(ActiveCommand::Stop));
+            std::wcout << L"disarm requested; wait for phase FAILED/manual_stop before unloading\n";
+        }
+    }
+    CloseExistingShared(mapping, shared);
+    return result;
+}
+
+std::uint64_t Random64() {
+    unsigned int low = 0;
+    unsigned int high = 0;
+    if (rand_s(&low) != 0 || rand_s(&high) != 0) return 0;
+    return static_cast<std::uint64_t>(low) | (static_cast<std::uint64_t>(high) << 32);
+}
+
+std::array<std::uint8_t, 16> NewSession() {
+    std::array<std::uint8_t, 16> session{};
+    for (std::size_t offset = 0; offset < session.size(); offset += sizeof(unsigned int)) {
+        unsigned int value = 0;
+        if (rand_s(&value) != 0) return {};
+        std::memcpy(session.data() + offset, &value, sizeof(value));
+    }
+    return session;
+}
+
+struct ParsedEvent {
+    std::uint64_t sequence = 0;
+    std::uint64_t related_sequence = 0;
+    std::uint32_t type_value = 0;
+    std::string type;
+    std::uint32_t online_frame = 0;
+    std::uint32_t result = 0;
+    std::uint32_t channel = 0;
+    std::uint32_t reliability = 0;
+    std::uint32_t length = 0;
+    std::uint32_t crc32 = 0;
+    std::uint32_t value0 = 0;
+    std::uint32_t value1 = 0;
+    std::uint32_t value2 = 0;
+    std::uint32_t value3 = 0;
+    std::string prefix;
+};
+
+bool JsonStringField(const std::string& line, const char* name, std::string& value) {
+    const std::string marker = std::string("\"") + name + "\":\"";
+    const std::size_t begin = line.find(marker);
+    if (begin == std::string::npos) return false;
+    const std::size_t value_begin = begin + marker.size();
+    const std::size_t end = line.find('"', value_begin);
+    if (end == std::string::npos) return false;
+    value = line.substr(value_begin, end - value_begin);
+    return true;
+}
+
+bool JsonUnsignedField(const std::string& line, const char* name, std::uint64_t& value) {
+    const std::string marker = std::string("\"") + name + "\":";
+    const std::size_t begin = line.find(marker);
+    if (begin == std::string::npos) return false;
+    std::size_t value_begin = begin + marker.size();
+    bool quoted = value_begin < line.size() && line[value_begin] == '"';
+    if (quoted) ++value_begin;
+    std::size_t end = value_begin;
+    while (end < line.size() && line[end] != ',' && line[end] != '}' &&
+           (!quoted || line[end] != '"')) ++end;
+    if (end == value_begin) return false;
+    try {
+        std::size_t consumed = 0;
+        value = std::stoull(line.substr(value_begin, end - value_begin), &consumed, 0);
+        return consumed == end - value_begin;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ParseLogEvent(const std::string& line, ParsedEvent& event) {
+    std::uint64_t value = 0;
+    if (!JsonUnsignedField(line, "sequence", event.sequence) ||
+        !JsonUnsignedField(line, "relatedSequence", event.related_sequence) ||
+        !JsonStringField(line, "type", event.type) ||
+        !JsonUnsignedField(line, "onlineFrame", value)) return false;
+    event.online_frame = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "result", value)) return false;
+    event.result = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "channel", value)) return false;
+    event.channel = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "reliability", value)) return false;
+    event.reliability = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "length", value)) return false;
+    event.length = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "crc32", value)) return false;
+    event.crc32 = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "value0", value)) return false;
+    event.value0 = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "value1", value)) return false;
+    event.value1 = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "value2", value)) return false;
+    event.value2 = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "value3", value)) return false;
+    event.value3 = static_cast<std::uint32_t>(value);
+    return JsonStringField(line, "prefix", event.prefix);
+}
+
+bool DecodeHex(const std::string& text, std::vector<std::uint8_t>& bytes) {
+    if (text.size() % 2 != 0) return false;
+    bytes.clear();
+    bytes.reserve(text.size() / 2);
+    auto nibble = [](char value) -> int {
+        if (value >= '0' && value <= '9') return value - '0';
+        if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+        if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t index = 0; index < text.size(); index += 2) {
+        const int high = nibble(text[index]);
+        const int low = nibble(text[index + 1]);
+        if (high < 0 || low < 0) return false;
+        bytes.push_back(static_cast<std::uint8_t>((high << 4) | low));
+    }
+    return true;
+}
+
+bool LoadEvents(const std::filesystem::path& path, std::vector<ParsedEvent>& events,
+                std::string& error) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        error = "cannot open " + path.string();
+        return false;
+    }
+    std::string line;
+    std::uint64_t expected = 1;
+    while (std::getline(input, line)) {
+        if (line.empty()) continue;
+        ParsedEvent event{};
+        if (!ParseLogEvent(line, event)) {
+            error = "invalid JSONL event in " + path.string();
+            return false;
+        }
+        if (event.sequence != expected) {
+            error = "event sequence gap in " + path.string() + " at " + std::to_string(expected);
+            return false;
+        }
+        ++expected;
+        events.push_back(std::move(event));
+    }
+    if (events.empty()) {
+        error = "empty log " + path.string();
+        return false;
+    }
+    return true;
+}
+
+using PacketKey = std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t>;
+
+struct HostAnalysis {
+    std::uint64_t instance = 0;
+    std::uint32_t target = 0;
+    std::map<PacketKey, unsigned> sends;
+    std::map<PacketKey, unsigned> receives;
+    std::array<std::uint32_t, 7> sent_kinds{};
+    std::array<std::uint32_t, 7> received_kinds{};
+    std::uint32_t original_sends = 0;
+    std::uint32_t original_receives = 0;
+    std::uint32_t successful_frames = 0;
+};
+
+bool ParseSidecarIdentity(const ParsedEvent& event,
+                          const std::array<std::uint8_t, 16>& session,
+                          std::uint64_t& instance, std::string& error) {
+    std::vector<std::uint8_t> prefix;
+    if (!DecodeHex(event.prefix, prefix) || prefix.size() != 32 ||
+        std::memcmp(prefix.data(), kActiveMagic, sizeof(kActiveMagic)) != 0 ||
+        prefix[4] != 1 || prefix[5] != 0 || prefix[6] != event.value0 ||
+        prefix[7] != kActivePacketSize ||
+        std::memcmp(prefix.data() + 8, session.data(), session.size()) != 0) {
+        error = "sidecar prefix/session/protocol mismatch at event " +
+                std::to_string(event.sequence);
+        return false;
+    }
+    instance = 0;
+    for (std::size_t index = 0; index < sizeof(instance); ++index) {
+        instance |= static_cast<std::uint64_t>(prefix[24 + index]) << (index * 8);
+    }
+    return instance != 0;
+}
+
+bool AnalyzeHost(const std::vector<ParsedEvent>& events,
+                 const std::array<std::uint8_t, 16>& session,
+                 HostAnalysis& analysis, std::string& error) {
+    std::size_t arm_index = events.size();
+    std::size_t summary_index = events.size();
+    for (std::size_t index = 0; index < events.size(); ++index) {
+        if (events[index].type == "sidecar_reject") {
+            error = "sidecar reject event " + std::to_string(events[index].sequence);
+            return false;
+        }
+        if (events[index].type == "active_armed" && arm_index == events.size()) arm_index = index;
+        if (events[index].type == "active_summary" && events[index].result == 0) summary_index = index;
+    }
+    if (arm_index == events.size() || summary_index == events.size() || summary_index <= arm_index) {
+        error = "missing successful armed-to-summary window";
+        return false;
+    }
+
+    std::uint64_t expected_send_sequence = 1;
+    std::uint64_t expected_receive_sequence = 1;
+    bool frame_open = false;
+    std::uint32_t frame_enter = 0;
+    std::uint32_t candidates = 0;
+    for (std::size_t index = arm_index; index <= summary_index; ++index) {
+        const ParsedEvent& event = events[index];
+        if (event.type == "sidecar_send" || event.type == "sidecar_receive") {
+            if (event.channel != kCustomChannel || event.reliability != 2 || event.length != 60 ||
+                event.result != 1 || event.value0 < 1 || event.value0 > 6) {
+                error = "invalid sidecar transport fields at event " + std::to_string(event.sequence);
+                return false;
+            }
+            std::uint64_t instance = 0;
+            if (!ParseSidecarIdentity(event, session, instance, error)) return false;
+            if (!analysis.target) analysis.target = event.value3;
+            if (analysis.target != event.value3 || analysis.target == 0 ||
+                analysis.target > kMaxActivePingCount) {
+                error = "inconsistent target ping count";
+                return false;
+            }
+            const bool send = event.type == "sidecar_send";
+            std::uint64_t& expected = send ? expected_send_sequence : expected_receive_sequence;
+            if (event.related_sequence != expected++) {
+                error = std::string(send ? "send" : "receive") +
+                        " txSequence gap at event " + std::to_string(event.sequence);
+                return false;
+            }
+            if (send) {
+                if (!analysis.instance) analysis.instance = instance;
+                if (analysis.instance != instance) {
+                    error = "local sender instance changed";
+                    return false;
+                }
+            }
+            PacketKey key{instance, event.related_sequence, event.value0, event.crc32};
+            auto& collection = send ? analysis.sends : analysis.receives;
+            if (++collection[key] != 1) {
+                error = "duplicate sidecar packet key";
+                return false;
+            }
+            auto& counts = send ? analysis.sent_kinds : analysis.received_kinds;
+            ++counts[event.value0];
+        } else if (event.type == "steam_send") {
+            if (event.channel != 0 || event.result != 1 || event.prefix.rfind("49534350", 0) == 0) {
+                error = "original Steam send invariant failed at event " +
+                        std::to_string(event.sequence);
+                return false;
+            }
+            ++analysis.original_sends;
+        } else if (event.type == "steam_packet_available") {
+            if (event.channel != 0) {
+                error = "original Steam available polled a nonzero channel";
+                return false;
+            }
+        } else if (event.type == "steam_receive") {
+            if (event.channel != 0 || event.result != 1 || event.prefix.rfind("49534350", 0) == 0) {
+                error = "original Steam receive invariant failed at event " +
+                        std::to_string(event.sequence);
+                return false;
+            }
+            ++analysis.original_receives;
+        } else if (event.type == "frame_update_enter") {
+            if (frame_open) {
+                error = "nested frame_update_enter";
+                return false;
+            }
+            frame_open = true;
+            frame_enter = event.online_frame;
+            candidates = 0;
+        } else if (event.type == "dispatch_candidate_pre" && frame_open) {
+            ++candidates;
+            if (event.online_frame != frame_enter) {
+                error = "candidate onlineFrame differs from frame entry";
+                return false;
+            }
+        } else if (event.type == "frame_update_exit") {
+            if (!frame_open) {
+                error = "frame_update_exit without entry";
+                return false;
+            }
+            if (event.result != 0) {
+                if (candidates != 1 || event.online_frame != frame_enter + 1) {
+                    error = "successful frame did not have one candidate and F+1 exit";
+                    return false;
+                }
+                ++analysis.successful_frames;
+            } else if (candidates != 0 || event.online_frame != frame_enter) {
+                error = "stalled frame changed state or reached candidate";
+                return false;
+            }
+            frame_open = false;
+        }
+    }
+    if (frame_open) {
+        error = "truncated frame at end of active window";
+        return false;
+    }
+    if (analysis.instance == 0 || analysis.target == 0) {
+        error = "no sidecar packets found";
+        return false;
+    }
+    const std::uint32_t target = analysis.target;
+    const std::array<std::uint32_t, 7> expected{{0, 1, 1, target, target, 1, 1}};
+    if (analysis.sent_kinds != expected || analysis.received_kinds != expected) {
+        error = "HELLO/PING/PONG/FIN kind counts were not exact";
+        return false;
+    }
+    if (analysis.original_sends < 300 || analysis.original_receives < 300 ||
+        analysis.successful_frames < target) {
+        error = "insufficient original channel 0 or frame activity in active window";
+        return false;
+    }
+    return true;
+}
+
+bool PairCorresponds(const HostAnalysis& a, const HostAnalysis& b) {
+    return a.instance != 0 && b.instance != 0 && a.instance != b.instance &&
+           a.target == kDefaultActivePingCount && b.target == a.target &&
+           a.sends == b.receives && b.sends == a.receives;
+}
+
+int AnalyzePair(const Options& options) {
+    std::vector<ParsedEvent> first;
+    std::vector<ParsedEvent> second;
+    std::string error;
+    if (!LoadEvents(options.analyze_a, first, error) || !LoadEvents(options.analyze_b, second, error)) {
+        std::cerr << "pair analysis failed: " << error << "\n";
+        return 20;
+    }
+    HostAnalysis a{};
+    HostAnalysis b{};
+    if (!AnalyzeHost(first, options.session, a, error) ||
+        !AnalyzeHost(second, options.session, b, error)) {
+        std::cerr << "pair analysis failed: " << error << "\n";
+        return 21;
+    }
+    if (!PairCorresponds(a, b)) {
+        std::cerr << "pair analysis failed: cross-host packet correspondence mismatch\n";
+        return 22;
+    }
+    std::cout << "pair analysis passed: target=" << a.target
+              << " A(instance=" << a.instance << ", channel0=" << a.original_sends << "/"
+              << a.original_receives << ", frames=" << a.successful_frames << ")"
+              << " B(instance=" << b.instance << ", channel0=" << b.original_sends << "/"
+              << b.original_receives << ", frames=" << b.successful_frames << ")\n";
+    return 0;
+}
+
+void PrintUsage() {
+    std::wcerr
+        << L"usage:\n"
+        << L"  isaac-sync-probe-injector --pid <pid> --mode passive --log <path> [--dll <path>] [--duration <sec>] [--keep-loaded]\n"
+        << L"  isaac-sync-probe-injector --new-session\n"
+        << L"  isaac-sync-probe-injector --pid <pid> --mode active --peer auto --session <32hex> --count 512 --log <path>\n"
+        << L"  isaac-sync-probe-injector --status <pid>\n"
+        << L"  isaac-sync-probe-injector --arm <pid> --session <32hex>\n"
+        << L"  isaac-sync-probe-injector --disarm <pid> --session <32hex>\n"
+        << L"  isaac-sync-probe-injector --unload <pid> [--dll <path>]\n"
+        << L"  isaac-sync-probe-injector --analyze-pair <host-a.jsonl> <host-b.jsonl> --session <32hex>\n"
+        << L"  isaac-sync-probe-injector --self-test\n";
+}
+
+struct ProtocolModel {
+    std::array<std::uint8_t, 16> session{};
+    std::uint64_t instance = 0;
+    std::uint64_t expected_peer = 0;
+    std::uint64_t remote_instance = 0;
+    std::uint64_t tx = 0;
+    std::uint64_t rx = 0;
+    std::uint32_t target = 0;
+    bool armed = false;
+    bool failed = false;
+
+    bool Send(ActivePacketKind kind, std::uint64_t correlation, ActivePacket& packet) {
+        if (!armed || failed) return false;
+        packet = BuildActivePacket(kind, session.data(), instance, ++tx, correlation, target, 1234);
+        return true;
+    }
+
+    bool Receive(const ActivePacket& packet, std::uint64_t peer) {
+        if (!armed || failed || peer != expected_peer ||
+            !ValidateActivePacket(packet, session.data(), target) || packet.tx_sequence != rx + 1) {
+            failed = true;
+            return false;
+        }
+        if (!remote_instance) {
+            if (packet.kind != static_cast<std::uint8_t>(ActivePacketKind::Hello) ||
+                packet.sender_instance_id == instance) {
+                failed = true;
+                return false;
+            }
+            remote_instance = packet.sender_instance_id;
+        } else if (remote_instance != packet.sender_instance_id) {
+            failed = true;
+            return false;
+        }
+        rx = packet.tx_sequence;
+        return true;
+    }
+};
+
+int SelfTest() {
+    wchar_t name[64]{};
+    BuildMappingName(1234, name);
+    if (std::wstring(name) != L"Local\\IsaacSyncProbe.1234") return 1;
+    if (JsonEscape("a\n\"b") != "a\\n\\\"b") return 2;
+    ProbeEvent json_event{};
+    json_event.sequence = 1;
+    json_event.related_sequence = 7;
+    json_event.type = static_cast<std::uint32_t>(EventType::SidecarSend);
+    json_event.channel = kCustomChannel;
+    json_event.reliability = 2;
+    json_event.data_length = 60;
+    json_event.crc32 = 0x12345678u;
+    std::ostringstream json_line;
+    WriteEvent(json_line, json_event);
+    ParsedEvent parsed_json{};
+    if (!ParseLogEvent(json_line.str(), parsed_json) || parsed_json.sequence != 1 ||
+        parsed_json.related_sequence != 7 || parsed_json.type != "sidecar_send" ||
+        parsed_json.channel != kCustomChannel || parsed_json.crc32 != 0x12345678u) return 20;
+    std::array<std::uint8_t, 16> session{};
+    for (std::size_t index = 0; index < session.size(); ++index) {
+        session[index] = static_cast<std::uint8_t>(index + 1);
+    }
+    ActivePacket layout = BuildActivePacket(ActivePacketKind::Ping, session.data(),
+                                            0x1122334455667788ull, 3, 9, 4, 0xAABBCCDDu);
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(&layout);
+    if (sizeof(layout) != 60 || offsetof(ActivePacket, crc32) != 56 ||
+        std::memcmp(bytes, "ISCP", 4) != 0 || bytes[4] != 1 || bytes[5] != 0 ||
+        bytes[6] != 3 || bytes[7] != 60 || bytes[24] != 0x88 || bytes[31] != 0x11 ||
+        !ValidateActivePacket(layout, session.data(), 4)) return 3;
+
+    ActivePacket corrupt = layout;
+    corrupt.crc32 ^= 1;
+    if (ValidateActivePacket(corrupt, session.data(), 4)) return 4;
+    corrupt = layout;
+    corrupt.protocol_version = 2;
+    if (ValidateActivePacket(corrupt, session.data(), 4)) return 5;
+    corrupt = layout;
+    corrupt.packet_size = 59;
+    if (ValidateActivePacket(corrupt, session.data(), 4)) return 6;
+    auto wrong_session = session;
+    wrong_session[0] ^= 1;
+    if (ValidateActivePacket(layout, wrong_session.data(), 4)) return 7;
+    corrupt = layout;
+    corrupt.kind = 0xFF;
+    corrupt.crc32 = Crc32Bytes(&corrupt, offsetof(ActivePacket, crc32));
+    if (ValidateActivePacket(corrupt, session.data(), 4) ||
+        ValidateActivePacket(layout, session.data(), 5)) return 18;
+
+    ProtocolModel a{session, 0xAAA1, 0xB001, 0, 0, 0, 4, false, false};
+    ProtocolModel b{session, 0xBBB2, 0xA001, 0, 0, 0, 4, false, false};
+    ActivePacket packet{};
+    if (a.Send(ActivePacketKind::Hello, 0, packet)) return 8; // disarmed is zero-send.
+    a.armed = b.armed = true;
+    ActivePacket a_hello{};
+    ActivePacket b_hello{};
+    if (!a.Send(ActivePacketKind::Hello, 0, a_hello) ||
+        !b.Send(ActivePacketKind::Hello, 0, b_hello) ||
+        !b.Receive(a_hello, 0xA001) || !a.Receive(b_hello, 0xB001)) return 9;
+    ActivePacket a_ack{};
+    ActivePacket b_ack{};
+    if (!a.Send(ActivePacketKind::HelloAck, b.instance, a_ack) ||
+        !b.Send(ActivePacketKind::HelloAck, a.instance, b_ack) ||
+        !b.Receive(a_ack, 0xA001) || !a.Receive(b_ack, 0xB001)) return 10;
+    for (std::uint64_t nonce = 1; nonce <= 4; ++nonce) {
+        ActivePacket a_ping{}, b_pong{}, b_ping{}, a_pong{};
+        if (!a.Send(ActivePacketKind::Ping, nonce, a_ping) || !b.Receive(a_ping, 0xA001) ||
+            !b.Send(ActivePacketKind::Pong, nonce, b_pong) || !a.Receive(b_pong, 0xB001) ||
+            !b.Send(ActivePacketKind::Ping, nonce, b_ping) || !a.Receive(b_ping, 0xB001) ||
+            !a.Send(ActivePacketKind::Pong, nonce, a_pong) || !b.Receive(a_pong, 0xA001)) return 11;
+    }
+    ActivePacket a_fin{}, b_fin{}, a_fin_ack{}, b_fin_ack{};
+    if (!a.Send(ActivePacketKind::Fin, 4, a_fin) || !b.Receive(a_fin, 0xA001) ||
+        !b.Send(ActivePacketKind::Fin, 4, b_fin) || !a.Receive(b_fin, 0xB001) ||
+        !a.Send(ActivePacketKind::FinAck, 4, a_fin_ack) || !b.Receive(a_fin_ack, 0xA001) ||
+        !b.Send(ActivePacketKind::FinAck, 4, b_fin_ack) || !a.Receive(b_fin_ack, 0xB001)) return 12;
+
+    ProtocolModel duplicate{session, 0xCCC3, 0xD001, 0, 0, 0, 4, true, false};
+    if (!duplicate.Receive(a_hello, 0xD001) || duplicate.Receive(a_hello, 0xD001) ||
+        !duplicate.failed || duplicate.Send(ActivePacketKind::Ping, 1, packet)) return 13;
+    ProtocolModel gap{session, 0xDDD4, 0xE001, 0, 0, 0, 4, true, false};
+    ActivePacket gap_packet = BuildActivePacket(ActivePacketKind::Hello, session.data(),
+                                                0xEEE5, 2, 0, 4, 0);
+    if (gap.Receive(gap_packet, 0xE001)) return 14;
+    ProtocolModel bad_peer{session, 0xFFF6, 0xF001, 0, 0, 0, 4, true, false};
+    if (bad_peer.Receive(a_hello, 0xF002)) return 15;
+    ProtocolModel timed_out{session, 0x1234, 0x5678, 0, 0, 0, 4, true, true};
+    if (timed_out.Send(ActivePacketKind::Ping, 1, packet)) return 19;
+    HostAnalysis first{};
+    HostAnalysis second{};
+    first.instance = 1;
+    second.instance = 2;
+    first.target = second.target = kDefaultActivePingCount;
+    first.sends[PacketKey{1, 1, 1, 2}] = 1;
+    second.receives = first.sends;
+    second.sends[PacketKey{2, 1, 1, 3}] = 1;
+    first.receives = second.sends;
+    if (!PairCorresponds(first, second)) return 16;
+    second.receives[PacketKey{1, 2, 1, 2}] = 1;
+    if (PairCorresponds(first, second)) return 17;
+    std::cout << "self-test passed: shared event size=" << sizeof(ProbeEvent)
+              << ", shared buffer size=" << sizeof(SharedProbeBuffer)
+              << ", active packet size=" << sizeof(ActivePacket)
+              << ", protocol simulation tx=" << a.tx << "/" << b.tx << "\n";
+    return 0;
+}
+
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    Options options;
+    if (!ParseOptions(argc, argv, options)) {
+        PrintUsage();
+        return 2;
+    }
+    if (options.action == Action::SelfTest) return SelfTest();
+    if (options.action == Action::NewSession) {
+        const auto session = NewSession();
+        bool nonzero = false;
+        for (const auto byte : session) nonzero |= byte != 0;
+        if (!nonzero) {
+            std::wcerr << L"secure session generation failed\n";
+            return 18;
+        }
+        std::cout << SessionHex(session.data()) << "\n";
+        return 0;
+    }
+    if (options.action == Action::AnalyzePair) return AnalyzePair(options);
+    if (options.action == Action::Status || options.action == Action::Arm ||
+        options.action == Action::Disarm) {
+        return ControlExisting(options);
+    }
+
+    if (options.dll_path.empty()) options.dll_path = ExecutableDirectory() / L"isaac-sync-probe.dll";
+    options.dll_path = std::filesystem::absolute(options.dll_path);
+    if (!std::filesystem::exists(options.dll_path)) {
+        std::wcerr << L"DLL does not exist: " << options.dll_path << L"\n";
+        return 3;
+    }
+
+    HANDLE process = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_CREATE_THREAD | PROCESS_VM_OPERATION |
+                                 PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, options.pid);
+    if (!process) {
+        std::wcerr << L"OpenProcess failed: " << GetLastError() << L"\n";
+        return 4;
+    }
+    if (!IsTargetIsaac(process)) {
+        std::wcerr << L"PID does not refer to isaac-ng.exe\n";
+        CloseHandle(process);
+        return 5;
+    }
+
+    if (options.action == Action::Unload) {
+        const bool success = InvokeShutdown(process, options.pid, options.dll_path);
+        CloseHandle(process);
+        std::wcout << (success ? L"probe unloaded\n" : L"probe unload failed\n");
+        return success ? 0 : 6;
+    }
+
+    if (FindRemoteModule(options.pid, L"isaac-sync-probe.dll")) {
+        std::wcerr << L"probe DLL is already loaded; unload it first\n";
+        CloseHandle(process);
+        return 7;
+    }
+
+    wchar_t mapping_name[64]{};
+    BuildMappingName(options.pid, mapping_name);
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                        sizeof(SharedProbeBuffer), mapping_name);
+    if (!mapping) {
+        CloseHandle(process);
+        return 8;
+    }
+    auto* shared = static_cast<SharedProbeBuffer*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                                                 sizeof(SharedProbeBuffer)));
+    if (!shared) {
+        CloseHandle(mapping);
+        CloseHandle(process);
+        return 9;
+    }
+    std::memset(shared, 0, sizeof(*shared));
+    shared->magic = kSharedMagic;
+    shared->version = kSharedVersion;
+    shared->event_size = sizeof(ProbeEvent);
+    shared->capacity = kEventCapacity;
+    shared->process_id = options.pid;
+    shared->mode = static_cast<std::uint32_t>(options.mode);
+    strncpy_s(shared->active_peer, options.peer.c_str(), _TRUNCATE);
+    if (options.mode == ProbeMode::Active) {
+        std::memcpy(shared->active.session_id, options.session.data(), options.session.size());
+        do {
+            shared->active.instance_id = Random64();
+        } while (shared->active.instance_id == 0);
+        shared->active.target_ping_count = options.ping_count;
+        shared->active.command = static_cast<LONG>(ActiveCommand::Disarmed);
+        shared->active.phase = static_cast<LONG>(ActivePhase::Disabled);
+        shared->active.failure = static_cast<LONG>(ActiveFailure::None);
+    }
+
+    if (!InjectDll(process, options.dll_path)) {
+        std::wcerr << L"LoadLibraryW injection failed\n";
+        UnmapViewOfFile(shared);
+        CloseHandle(mapping);
+        CloseHandle(process);
+        return 10;
+    }
+
+    const auto init_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < init_deadline) {
+        const auto state = static_cast<ProbeState>(InterlockedCompareExchange(&shared->state, 0, 0));
+        if (state == ProbeState::Running || state == ProbeState::VersionMismatch ||
+            state == ProbeState::HookFailure || state == ProbeState::ActiveUnavailable) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const auto state = static_cast<ProbeState>(InterlockedCompareExchange(&shared->state, 0, 0));
+    if (state != ProbeState::Running) {
+        std::cerr << "probe initialization failed: " << shared->status << "\n";
+        InvokeShutdown(process, options.pid, options.dll_path);
+        UnmapViewOfFile(shared);
+        CloseHandle(mapping);
+        CloseHandle(process);
+        return 11;
+    }
+
+    if (options.log_path.empty()) {
+        options.log_path = std::filesystem::current_path() / L"artifacts" /
+                           (L"probe-" + std::to_wstring(options.pid) + L".jsonl");
+    }
+    options.log_path = std::filesystem::absolute(options.log_path);
+    std::filesystem::create_directories(options.log_path.parent_path());
+    std::ofstream log(options.log_path, std::ios::binary | std::ios::trunc);
+    if (!log) {
+        std::wcerr << L"cannot open log: " << options.log_path << L"\n";
+        InvokeShutdown(process, options.pid, options.dll_path);
+        UnmapViewOfFile(shared);
+        CloseHandle(mapping);
+        CloseHandle(process);
+        return 12;
+    }
+
+    std::map<std::uint32_t, std::uint64_t> counts;
+    LONG64 next_sequence = 1;
+    auto drain_available = [&] {
+        const LONG64 last = InterlockedCompareExchange64(&shared->write_sequence, 0, 0);
+        if (last - next_sequence >= static_cast<LONG64>(shared->capacity)) {
+            next_sequence = last - shared->capacity + 1;
+        }
+        while (next_sequence <= last) {
+            const auto& event = shared->events[static_cast<std::size_t>((next_sequence - 1) % shared->capacity)];
+            const LONG64 published = InterlockedCompareExchange64(
+                const_cast<volatile LONG64*>(&event.sequence), 0, 0);
+            if (published != next_sequence) break;
+            ProbeEvent copy{};
+            std::memcpy(&copy, &event, sizeof(copy));
+            MemoryBarrier();
+            if (event.sequence != published) break;
+            WriteEvent(log, copy);
+            ++counts[copy.type];
+            ++next_sequence;
+        }
+    };
+    bool active_passed = false;
+    bool active_failed = false;
+    bool timeout_requested = false;
+    auto timeout_request_deadline = std::chrono::steady_clock::time_point::max();
+    const auto passive_deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::seconds(options.duration_seconds);
+    const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::minutes(5);
+    auto active_deadline = std::chrono::steady_clock::time_point::max();
+    ActivePhase last_phase = ActivePhase::Disabled;
+    while (true) {
+        drain_available();
+        log.flush();
+        const auto now = std::chrono::steady_clock::now();
+        if (options.mode == ProbeMode::Passive) {
+            if (now >= passive_deadline) break;
+        } else {
+            const ActivePhase phase = static_cast<ActivePhase>(
+                InterlockedCompareExchange(&shared->active.phase, 0, 0));
+            if (phase != last_phase) {
+                std::cout << "phase=" << ActivePhaseName(phase)
+                          << " status=" << shared->active.status << "\n";
+                last_phase = phase;
+            }
+            if (active_deadline == std::chrono::steady_clock::time_point::max() &&
+                (phase == ActivePhase::Handshaking || phase == ActivePhase::Running ||
+                 phase == ActivePhase::Finishing || phase == ActivePhase::PostObserve)) {
+                active_deadline = now + std::chrono::seconds(90);
+            }
+            if (phase == ActivePhase::Passed) {
+                active_passed = true;
+                break;
+            }
+            if (phase == ActivePhase::Failed) {
+                active_failed = true;
+                break;
+            }
+            const bool preparation_timed_out = active_deadline ==
+                std::chrono::steady_clock::time_point::max() && now >= ready_deadline;
+            const bool exchange_timed_out = active_deadline !=
+                std::chrono::steady_clock::time_point::max() && now >= active_deadline;
+            if (!timeout_requested && (preparation_timed_out || exchange_timed_out)) {
+                InterlockedExchange(&shared->active.command,
+                                    static_cast<LONG>(ActiveCommand::Timeout));
+                timeout_requested = true;
+                timeout_request_deadline = now + std::chrono::seconds(3);
+                std::cerr << "active timeout requested; waiting for the frame hook to disarm\n";
+            }
+            if (timeout_requested && now >= timeout_request_deadline) {
+                std::cerr << "active timeout was not acknowledged; DLL remains loaded for safety\n";
+                active_failed = true;
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    bool unload_success = true;
+    const bool safe_active_unload = options.mode != ProbeMode::Active || active_passed ||
+                                    static_cast<ActivePhase>(shared->active.phase) == ActivePhase::Failed;
+    if (!options.keep_loaded && safe_active_unload) {
+        if (!InvokeShutdown(process, options.pid, options.dll_path)) {
+            std::wcerr << L"warning: automatic probe unload failed\n";
+            unload_success = false;
+        }
+        drain_available();
+        log.flush();
+    }
+
+    std::wcout << L"log: " << options.log_path << L"\n";
+    for (const auto& [type, count] : counts) {
+        std::cout << EventTypeName(static_cast<EventType>(type)) << ": " << count << "\n";
+    }
+    std::cout << "overwritten_events: " << shared->overwritten_events << "\n";
+    if (options.mode == ProbeMode::Active) PrintActiveStatus(*shared);
+
+    UnmapViewOfFile(shared);
+    CloseHandle(mapping);
+    CloseHandle(process);
+    if (options.mode == ProbeMode::Active && (!active_passed || active_failed)) return 23;
+    return unload_success ? 0 : 24;
+}
