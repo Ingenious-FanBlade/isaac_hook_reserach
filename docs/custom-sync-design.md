@@ -4,7 +4,7 @@
 
 | 主题 | 设计决策 | 验证状态 |
 | --- | --- | --- |
-| 消息承载 | 按运行时网络后端复用原 P2P connection；Steam/EOS 都使用独立 channel `0xFD` | Steam channel 冲突扫描已通过；Steam active 验证器已实现，真实双机传输待验证 |
+| 消息承载 | 按运行时网络后端复用原 P2P connection；Steam/EOS 都使用独立 channel `0xFD` | Steam backend `2` 已完成真实双机验收：两个方向 512 PING/PONG 无丢失、重复、乱序，原版 channel `0` 不受影响；EOS 仍待验证 |
 | 玩家键 | 带后端标签的 `PeerKey`；当前 Steam 后端使用 `steam:<SteamID64>`，由冻结 roster 派生 session `playerSlot` | Steam 会话内关联已确认；重连待验证 |
 | Lua 分发 | `RVA 0x5110AB` 调用原函数之前 | stall、成功推进、实际输入应用及相对 `MC_POST_UPDATE` 的主线程顺序均已确认 |
 
@@ -75,7 +75,19 @@ DISCOVERING（只观察 channel 0）
 
 在 HANDSHAKING/RUNNING/FINISHING 中，每次输入推进调用前最多读取 64 个 `0xFD` 包；PONG 立即发送，新 PING 只在成功推进后发送。因此 stall 不阻塞对已到达包的应答，也不会用 stall 重试次数制造额外 PING。任何 header、session、peer、instance、CRC、序号或状态错误都会 fail closed，之后不再发送 sidecar。
 
-该协议和控制器已完成构建及离线状态机测试，但还没有按真实双机步骤执行。因此本节只确定验收工具和通过条件，不能作为 channel `0xFD` 已可靠有序的运行证据。
+该协议和控制器先完成离线状态机测试，并于 2026-08-03 按真实双机步骤执行通过。每端恰好发送/接收 512 个 PING、发送/接收 512 个 PONG，两个方向的 1028 个全类型包均按 sender instance、`txSequence`、kind、correlation 和 CRC 逐包对应；reject 为 0。active 窗口内原版 channel `0` 的 A/B 成功收发分别为 2929/2929、1977/1977，非零原版 channel 和 `ISCP` 混入均为 0。该结果把 Steam backend `2` 的 `0xFD` 承载升级为“双端已实测”，不外推到 EOS backend `3`。
+
+## 实现准入结论
+
+截至 2026-08-03，消息承载、会话内 Steam PeerKey/设备关联和精确 Lua 分发时机三个核心前置条件均已满足，可以开始实现预期功能的首个受限版本。首版范围固定为：
+
+- 仅 Steam backend `2`，恰好两个 peer，每个 peer 一个玩家。
+- 复用原 P2P connection，sidecar 固定 channel `0xFD`、可靠模式 `2`，不修改原版 channel `0` 或输入 payload。
+- roster 以双方规范 SteamID64 排序并冻结 `playerSlot`；本局离开后保留 tombstone，不在首版支持重连恢复或中途加入。
+- 在 `RVA 0x5110AB` 原调用前执行确定性 sidecar Lua 分发；只允许整数和固定协议字段，不传本地指针、实体地址或时间。
+- 对游戏构建、协议版本、roster、Mod/port 清单不一致以及 TractorBeam/未知虚表 Hook 一律 fail closed。
+
+因此现在可以开始实现“正式 sidecar 协议、队列/ready gate、冻结 roster、Lua 注册与 `Isaac.Sync` 最小 API”。但不能把首版描述成通用联机实现：断线重连、单 peer 多本地玩家、EOS backend `3`、第三方网络 Hook 兼容仍是后续扩展。稳定 Mod ID/version 尚未从游戏元数据动态确认，首版应把显式协议/Mod 标识作为配置或编译期常量并纳入握手，不能使用显示名或本地路径代替。
 
 ## 稳定 roster 和 `playerSlot`
 
@@ -186,14 +198,16 @@ active sidecar 只有在双方握手一致时启用。握手至少比较：
 - Steam 原版 channel：416 次成功发送、713 次可用性查询和 413 次成功接收全部为 `0`。
 - Steam identity：148/148 次远端 SteamID64、游戏 8 字节 identity 与设备保存值一致。
 - Lua 顺序：601/601 次 candidate 早于同一主线程的 `MC_POST_UPDATE` marker；pcall 关联、线程和顺序异常均为 `0`。
+- Steam `0xFD` 双机传输：每端 512 PING/PONG、1028 个全类型 Send/Receive，两个方向逐包对应，`txSequence=1..1028`、correlation `1..512`，缺失/重复/乱序/reject 均为 0。
+- active 窗口原版隔离：A/B channel `0` 成功收发分别为 2929/2929、1977/1977；原版非零 channel、`ISCP` 混入及 candidate/frame 异常均为 0。
+- 无第三方虚表 Hook 的安全边界：active 启动时确认 SteamNetworking 三槽属于 `steamclient.dll`；TractorBeam/未知 Hook 固定拒绝，不宣称兼容。
 
 仍需完成：
 
-- 在双方都显示 `READY-DISARMED` 后，用同一 session 武装已实现的 active 验证器；每端完成 512 个 PING/PONG、FIN/ACK，双日志逐包对应且 reject 为零。
-- 同时验证原版 channel `0` 的输入推进不受影响。
 - 断线重连后 SteamID64 不变并恢复原 slot。
 - 若声称支持本地多人，验证 `(PeerKey, localPlayerOrdinal)` 在双方一致。
-- 在无 TractorBeam 环境完成本轮验收；当前 active 对 TractorBeam/未知虚表 Hook 固定 fail closed，不宣称兼容。
 - 实际启用 EOS backend `3` 时，另行完成 channel、PUID、设备和重连验收。
+- 确认游戏元数据中可跨客户端稳定获取的 Mod ID/version；在此之前首版只接受显式协议标识并纳入握手。
+- 补测对局创建、正常退出和异常断线时正式 sidecar roster、队列、Lua registry reference 的清理生命周期。
 
 详细 RVA、探针事件和当前实测限制见 [custom-sync-runtime-analysis.md](custom-sync-runtime-analysis.md)。

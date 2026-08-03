@@ -8,9 +8,12 @@
 
 - [online-input-delay.md](docs/online-input-delay.md)：`onlineInputDelay`、输入帧队列与 lockstep 推进链。
 - [custom-sync-design.md](docs/custom-sync-design.md)：自定义同步操作的设计边界、数据模型与 Lua API 草案。
+- [custom-sync-v1-design.md](docs/custom-sync-v1-design.md)：Steam 两 peer 首版的实现规格、正式线协议、ready gate、Lua API、失败策略与验收计划。
+- [custom-sync-v2-design.md](docs/custom-sync-v2-design.md)：在 V1 基线上启用真实握手、no-op frame store、activation barrier 与 custom ready gate 的 M3 增量规格。
+- [custom-sync-v2-m4-design.md](docs/custom-sync-v2-m4-design.md)：在已验证 M3 基线上启用 protocol v2、整数 `Send`、pending frame record 与确定性 Lua handler 分发的 M4 规格。
 - [custom-sync-runtime-analysis.md](docs/custom-sync-runtime-analysis.md)：当前运行实例的 RVA、Steam/EOS 后端证据、无断点注入探针、实际运行结果与动态验收条件。
 
-本 README 保留完整的历史分析记录和原始上下文；上述三个文档是按主题整理的入口，不以旧 VA 作为版本无关定位依据。
+本 README 保留完整的历史分析记录和原始上下文；上述文档是按主题整理的入口，不以旧 VA 作为版本无关定位依据。
 
 ## 当前研究目标
 

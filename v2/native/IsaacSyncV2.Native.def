@@ -1,0 +1,3 @@
+LIBRARY "IsaacSyncV2.Native.dll"
+EXPORTS
+    IsaacSyncShutdown=_IsaacSyncShutdown@4

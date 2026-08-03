@@ -6,11 +6,11 @@
 
 | 问题 | 当前结论 | 状态 |
 | --- | --- | --- |
-| 自定义消息承载 | 当前后端枚举为 `2`，使用 Steam `ISteamNetworking`/`SteamNetworking006`；独立 channel `0xFD` | Steam 路径和 channel 冲突扫描已动态确认；active 双端验证器已实现并通过离线测试，真实双机传输待执行 |
-| 原版 channel | Steam 原版发送、可用性查询和接收均固定 channel `0`；416 次发送和 413 次接收动态样本无例外 | 当前 Steam 后端已确认 |
+| 自定义消息承载 | 当前后端枚举为 `2`，使用 Steam `ISteamNetworking`/`SteamNetworking006`；独立 channel `0xFD` | 2026-08-03 双机实测通过：两个方向各 1028 个协议包逐包对应，512 个 PING/PONG 无丢失、重复或乱序 |
+| 原版 channel | Steam 原版发送、可用性查询和接收均固定 channel `0` | active 窗口 A/B 分别 2929/2929、1977/1977 次成功收发，非零 channel 和 `ISCP` 混入均为 0 |
 | 稳定玩家身份 | 当前 Steam 后端的游戏 8 字节 identity 就是 `CSteamID`/SteamID64；`PeerKey=steam:<uint64>` | 会话内设备关联已确认；断线重连恢复 slot 待验证 |
 | 精确分发位置 | `RVA 0x5110AB` 调用 `RVA 0x50D640` 之前 | ready stall、输入应用及成功帧相对 `MC_POST_UPDATE` 的主线程顺序均已动态确认 |
-| 当前动态结果 | Lua marker 样本记录 602 次 candidate、602 次 `lua_pcallk` 和 601 次 `MC_POST_UPDATE` marker，sequence 无缺口 | 601/601 次 candidate 早于同主线程 marker；最后一次 pcall 用于安全移除 marker |
+| 当前动态结果 | Lua marker 顺序与 Steam `0xFD` 双机传输均完成 | 601/601 次 candidate 早于同主线程 marker；active 双日志共 242790 个事件，sequence 缺口为 0 |
 
 这里的“静态已确认”表示当前版本有 RVA、机器码和控制流/数据流证据；“设计已确定”不等于已完成双客户端实测。
 
@@ -60,11 +60,11 @@ Steam 实现通过 `SteamInternal_ContextInit` 和字符串 `SteamNetworking006`
 - 713 次 Available 全部请求 `channel=0`，其中 413 次有包；对应 413 次 Receive 全部成功且 `channel=0`。
 - 发送和接收的远端 SteamID64 均为同一 peer；文档只保留截断形式 `steam:…592585`。
 
-Steam 官方文档说明 channel 是同一 P2P connection 上的虚拟端口，接收方必须以相同 channel 读取；不同 channel 仍复用底层连接。因此当前 Steam 后端的 sidecar 固定使用 `0xFD`，原版 channel `0` 无需改写筛选；自定义同步记录使用 `k_EP2PSendReliable=2`，不照搬原版 `1`（`k_EP2PSendUnreliableNoDelay`）。参见 [ISteamNetworking::SendP2PPacket](https://partner.steamgames.com/doc/api/ISteamNetworking?l=english)。active 验证器现已实现；在真实双机日志通过配对分析前，`0xFD` 的双向可靠有序仍保持“需要动态验证”。
+Steam 官方文档说明 channel 是同一 P2P connection 上的虚拟端口，接收方必须以相同 channel 读取；不同 channel 仍复用底层连接。因此当前 Steam 后端的 sidecar 固定使用 `0xFD`，原版 channel `0` 无需改写筛选；自定义同步记录使用 `k_EP2PSendReliable=2`，不照搬原版 `1`（`k_EP2PSendUnreliableNoDelay`）。参见 [ISteamNetworking::SendP2PPacket](https://partner.steamgames.com/doc/api/ISteamNetworking?l=english)。2026-08-03 的真实双机日志已通过逐包配对分析，故 Steam backend `2` 的该承载方式升级为“双端已实测”；结论不外推到 EOS backend `3`。
 
 ### Steam `0xFD` active 验证器
 
-active 模式严格限定 backend `2`。启动时同时验证当前网络对象虚表为 `moduleBase + RVA 0x7A2440`，并要求 `SteamNetworking006` 的 Send/Available/Read 原始三槽都属于 `steamclient.dll`；EOS backend `3`、TractorBeam 或未知虚表 Hook 均 fail closed。本轮没有把该验证器注入当前客户端，以下是已实现并通过离线自测的行为，不是双机实测结果。
+active 模式严格限定 backend `2`。启动时同时验证当前网络对象虚表为 `moduleBase + RVA 0x7A2440`，并要求 `SteamNetworking006` 的 Send/Available/Read 原始三槽都属于 `steamclient.dll`；EOS backend `3`、TractorBeam 或未知虚表 Hook 均 fail closed。下列机制先通过离线状态机测试，并于 2026-08-03 完成真实双机验收。
 
 - disarmed 阶段只观察原版 channel `0`。发现唯一 SteamID64、累计 60 次成功 frame、30 次成功发送和 30 次成功接收后进入 `READY-DISARMED`；在此之前不会调用 `0xFD`。
 - 两端必须使用同一 128 位 session 码分别手动 `--arm`。HELLO/ACK 完成后，每个成功推进最多产生一个新 PING；每次 frame update 前最多读取 64 个 `0xFD` 包，PONG 立即发送，因此 ready stall 仍可排空已到达包但不制造新 PING。
@@ -92,6 +92,36 @@ $session = .\build\RelWithDebInfo\isaac-sync-probe-injector.exe --new-session
 ```
 
 active 记录器保持前台，准备阶段最多等待 5 分钟，武装后最多等待 90 秒。双日志分析器不按两机 QPC 排序，而以 session、sender instance、`txSequence`、kind 和 CRC 做逐包交叉对应；同时检查 JSONL sequence 连续、原版 channel `0`、原版 payload 不含 `ISCP`、每个成功 frame 恰好一次 candidate 且退出为 `F+1`，以及每端至少 300 次原版成功发送/接收和目标数量的成功 frame。
+
+### 2026-08-03 Steam 双机实测
+
+原始日志保存在 `build/RelWithDebInfo/host-a.jsonl` 和 `build/RelWithDebInfo/host-b.jsonl`。文档只记录一次性 session 的截断形式 `0c20…fe6d`，不记录完整 SteamID64。文件证据：
+
+| 日志 | 大小 | SHA-256 | JSONL sequence |
+| --- | ---: | --- | --- |
+| host A | 68912299 字节 | `A0311B601E3C9B54DA125E38B59C6F0171293D4D0FEA575800F3B21DEA9D565E` | `1..141551`，缺口 0 |
+| host B | 49269919 字节 | `4275177FAC55DDD537622E0389B20A522BE7236FCC4C40609731248DD68F9380` | `1..101239`，缺口 0 |
+
+两端均依次进入 `DISCOVERING -> READY-DISARMED -> HANDSHAKING -> RUNNING -> FINISHING -> POST-OBSERVE -> PASSED`，最终 `failure=none`、`reject=0`。逐包验证结果：
+
+- 每端发送和接收均为 1028 个 sidecar 包：HELLO 1、HELLO_ACK 1、PING 512、PONG 512、FIN 1、FIN_ACK 1。
+- 两个 sender 的 `txSequence` 都严格为 `1..1028`；PING/PONG correlation 都严格为 `1..512`。
+- A-send 与 B-receive、B-send 与 A-receive 按 session、sender instance、`txSequence`、kind、correlation 和 CRC 逐包完全相等；两个方向缺失 0、额外 0，sender instance 彼此不同。
+- 全部 4112 条 sidecar Send/Receive 事件均为 channel `0xFD`、`k_EP2PSendReliable=2`、长度 60、结果成功；`sidecar_reject=0`。
+- active 窗口中，A 的原版 channel `0` 成功发送/接收为 2929/2929，B 为 1977/1977；所有原版 Send/Available/Receive 的非零 channel 数为 0，原版 payload 首部出现 `ISCP` 的次数为 0。原版长度仍只出现 16、24、40 字节。
+
+帧和 candidate 检查也覆盖了实际 stall：
+
+| 主机 | active 到 summary 成功尝试 | stall | candidate/frame 异常 |
+| --- | ---: | ---: | ---: |
+| A | 851 | 657 | 0 |
+| B | 574 | 18 | 0 |
+
+每个成功尝试都恰好一次 candidate 并从 `F` 退出为 `F+1`；每个 stall 都没有 candidate 且保持 `F`。A 比 B 更早武装：等待第一个远端包期间仍有 278 次成功推进和 221 次 stall；随后 PING 阶段有 512 次成功推进和 389 次 stall，但最终 PING 仍恰好 512 个，证明 stall 没有制造重复 PING。FIN/ACK 后两端都停止 `0xFD`，再完成至少 60 个成功 frame 的 channel `0` 后观察。
+
+终端输出显示两端均产生 `probe_started=1`、`probe_stopped=1` 并报告“target bytes restored”。本机 A 另行只读确认 `isaac-ng.exe` PID `32140` 仍正常响应且探针模块不存在。主机 B 的进程/模块状态只由其控制器输出证明；本次没有提供两端 x32dbg 的最终断点和 patch 列表，因此不能把 2026-08-01 的 x32dbg `running / breakpoint 0 / patch 0` 复查冒充为本次 active 会话的独立复查。
+
+`overwritten_events` 的 A/B 值 137455/97143 都恰好等于 `总事件数 - 4096`，表示固定环形槽发生复用；由于外部记录器持续转存后的 JSONL sequence 均完整连续，这不是日志丢失数。
 
 ### EOS 备用后端
 
@@ -258,6 +288,7 @@ JSONL 统一包含 sequence、QPC、线程、RVA、onlineFrame 和关联序号�
 | 最终竞态加固 smoke 3 秒 | `probe_started=1`、`probe_stopped=1`、91 次成功推进、183 次 Steam 轮询 | 最新 DLL 自动安装、采集、恢复和卸载成功 |
 | Lua marker passive 20 秒 | 602 candidate、602 pcall、601 `MC_POST_UPDATE` marker | 601/601 次同主线程且 candidate 更早；窗口线程和最早线程均为 `22660`；sequence 缺口 `0` |
 | Steam active 离线自测 | 60 字节布局/CRC、双内存状态机交错 HELLO/PING/PONG/FIN、错误 session/version/size/CRC/peer/sequence 与失败后零发送 | 实现级测试通过；没有注入或产生网络流量，不能替代真实双机验收 |
+| Steam active 双机实测 | 两端各 1028 Send/Receive、512 PING/PONG、FIN/ACK；A/B active channel 0 成功收发 2929/2929、1977/1977 | 两方向逐包对应；sequence、correlation、CRC 无缺失/重复/乱序；reject、原版非零 channel、candidate/frame 异常均为 0 |
 
 首次 20 秒运行使用的中间注入器只按未装饰名解析 `ProbeShutdown`，没有处理 x86 导出 `_ProbeShutdown@4`，导致 x32dbg 捕获了错误辅助线程的执行异常并短暂停住目标。这次运行不满足“全程不暂停”的验收条件。故障辅助线程没有执行游戏代码；恢复后修正为同时解析两种导出名，并由最终 smoke run 证明普通 `--unload` 可完成。全程没有新增断点；最终字节、IAT、模块和运行状态已逐项复查。
 
@@ -273,11 +304,11 @@ JSONL 统一包含 sequence、QPC、线程、RVA、onlineFrame 和关联序号�
 
 尚未完成、不得写成实测确认的项目：
 
-- 使用已实现 active 验证器完成 channel `0xFD` 的真实双机双向可靠有序 Ping/Pong，并证明同一窗口内原版 channel `0` 不受影响。
 - 断线重连后 SteamID64 不变并恢复原 slot。
 - 单 Steam peer 多本地玩家的稳定 `localPlayerOrdinal`。
 - 若未来实际启用 EOS backend `3`，单独完成 EOS channel 扫描、PUID 与设备关联及重连验证。
+- 本次 active 双机结束后的主机 B 进程/模块状态和双方 x32dbg `running / breakpoint 0 / patch 0` 尚未独立读取；只能引用控制器的恢复/卸载成功结果。
 
-这些项目需要双端 active sidecar、断线重连测试，或一场实际 EOS backend `3` 会话。
+这些项目需要断线重连、本地多人、实际 EOS backend `3` 会话，或补充本次双机的运行后只读复查；它们不再阻塞“Steam backend `2`、两 peer、每 peer 单玩家、不支持重连”的首版实现。
 
 最新 Lua marker 采集自动卸载后，x32dbg 确认 PID `26860` 仍为 `running`、断点 `0`、patch `0`、探针模块不存在；三个 callsite 已恢复原机器码，`lua_pcallk`/Steam/EOS IAT 和 `SteamNetworking006` 虚表也均恢复注入前值。更早的 Steam 采集曾在加载 TractorBeam 的环境中验证外层包装与恢复；本次虚表原始目标位于 `steamclient.dll`，补上了无 TractorBeam 环境的采样。
