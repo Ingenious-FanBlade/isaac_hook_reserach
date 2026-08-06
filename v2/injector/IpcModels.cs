@@ -83,7 +83,21 @@ internal sealed record IpcSnapshot(
     uint LastDispatchSlot,
     ushort LastDispatchPort,
     ushort LastDispatchOpcode,
-    int LastDispatchPayload);
+    int LastDispatchPayload,
+    uint PeerCount,
+    uint LocalSlot,
+    uint CoordinatorSlot,
+    uint FrozenSlotMask,
+    uint ActivationReadyMask,
+    uint FanoutPendingMask,
+    ulong[] PeerTokens,
+    uint[] ReceivedThroughBySlot,
+    long[] NextReceiveSequenceBySlot,
+    long[] PacketsSentBySlot,
+    long[] PacketsReceivedBySlot,
+    long[] RecordsReceivedBySlot,
+    long[] HandlerInvocationsBySlot,
+    long FanoutRetryCount);
 
 internal sealed record IpcEventRecord(
     long Sequence,
@@ -102,6 +116,7 @@ internal sealed record IpcEventRecord(
     ushort Count,
     uint OperationFrame,
     uint SenderSlot,
+    uint RecipientSlot,
     ushort Port,
     ushort Opcode,
     int Payload,
@@ -125,6 +140,7 @@ internal sealed record IpcEventRecord(
         recordCount = Count,
         operationFrame = OperationFrame,
         senderSlot = SenderSlot,
+        recipientSlot = RecipientSlot,
         port = Port,
         opcode = Opcode,
         payload = Payload,
@@ -134,13 +150,13 @@ internal sealed record IpcEventRecord(
 
 internal static class IpcLayout
 {
-    public const uint Magic = 0x344D5349;
-    public const uint AbiVersion = 3;
-    public const int SharedSize = 918368;
-    public const int EventCapacity = 4096;
-    public const int EventOffset = 864;
-    public const int EventSize = 224;
-    public const string MappingPrefix = @"Local\IsaacSyncV2.M4.";
+    public const uint Magic = 0x354D5349;
+    public const uint AbiVersion = 4;
+    public const int SharedSize = 1901648;
+    public const int EventCapacity = 8192;
+    public const int EventOffset = 1104;
+    public const int EventSize = 232;
+    public const string MappingPrefix = @"Local\IsaacSyncV2.M5.";
 }
 
 internal sealed class IpcSession : IDisposable
@@ -160,7 +176,7 @@ internal sealed class IpcSession : IDisposable
         string directory = Path.Combine(AppContext.BaseDirectory, "logs");
         Directory.CreateDirectory(directory);
         LogPath = Path.Combine(directory,
-            $"isaac-sync-v2-m4-{processId}-{DateTime.Now:yyyyMMdd-HHmmss-fff}.jsonl");
+            $"isaac-sync-v2-m5-{processId}-{DateTime.Now:yyyyMMdd-HHmmss-fff}.jsonl");
         _log = new StreamWriter(LogPath, append: false, new UTF8Encoding(false)) { AutoFlush = true };
     }
 
@@ -220,7 +236,7 @@ internal sealed class IpcSession : IDisposable
             view.ReadUInt32(8) != IpcLayout.SharedSize ||
             view.ReadUInt32(12) != processId)
         {
-            throw new InvalidDataException("共享内存不是 Isaac Sync V2/M4 / ABI 3。");
+            throw new InvalidDataException("共享内存不是 Isaac Sync V2/M5 / ABI 4。");
         }
     }
 
@@ -252,7 +268,13 @@ internal sealed class IpcSession : IDisposable
                 _view.ReadUInt32(832), _view.ReadInt32(836), _view.ReadUInt32(840),
                 (DispatchGuardState)_view.ReadInt32(844), _view.ReadUInt32(848),
                 _view.ReadUInt32(852), _view.ReadUInt16(856), _view.ReadUInt16(858),
-                _view.ReadInt32(860));
+                _view.ReadInt32(860),
+                _view.ReadUInt32(864), _view.ReadUInt32(868), _view.ReadUInt32(872),
+                _view.ReadUInt32(876), _view.ReadUInt32(880), _view.ReadUInt32(884),
+                ReadUInt64Array(888, 4), ReadUInt32Array(920, 4),
+                ReadInt64Array(936, 4), ReadInt64Array(968, 4),
+                ReadInt64Array(1000, 4), ReadInt64Array(1032, 4),
+                ReadInt64Array(1064, 4), _view.ReadInt64(1096));
         }
     }
 
@@ -279,9 +301,9 @@ internal sealed class IpcSession : IDisposable
                     _view.ReadUInt64(offset + 56), _view.ReadUInt64(offset + 64),
                     _view.ReadUInt32(offset + 72), _view.ReadUInt16(offset + 76),
                     _view.ReadUInt16(offset + 78), _view.ReadUInt32(offset + 80),
-                    _view.ReadUInt32(offset + 84), _view.ReadUInt16(offset + 88),
-                    _view.ReadUInt16(offset + 90), _view.ReadInt32(offset + 92),
-                    ReadUtf8(offset + 96, 128));
+                    _view.ReadUInt32(offset + 84), _view.ReadUInt32(offset + 88),
+                    _view.ReadUInt16(offset + 92), _view.ReadUInt16(offset + 94),
+                    _view.ReadInt32(offset + 96), ReadUtf8(offset + 100, 128));
                 if (_view.ReadInt64(offset) != published) break;
                 records.Add(record);
                 _log.WriteLine(record.ToJson());
@@ -331,6 +353,30 @@ internal sealed class IpcSession : IDisposable
         int length = Array.IndexOf(bytes, (byte)0);
         if (length < 0) length = bytes.Length;
         return Encoding.UTF8.GetString(bytes, 0, length);
+    }
+
+    private ulong[] ReadUInt64Array(int offset, int count)
+    {
+        var result = new ulong[count];
+        for (int index = 0; index < count; ++index)
+            result[index] = _view.ReadUInt64(offset + index * sizeof(ulong));
+        return result;
+    }
+
+    private uint[] ReadUInt32Array(int offset, int count)
+    {
+        var result = new uint[count];
+        for (int index = 0; index < count; ++index)
+            result[index] = _view.ReadUInt32(offset + index * sizeof(uint));
+        return result;
+    }
+
+    private long[] ReadInt64Array(int offset, int count)
+    {
+        var result = new long[count];
+        for (int index = 0; index < count; ++index)
+            result[index] = _view.ReadInt64(offset + index * sizeof(long));
+        return result;
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(_disposed, this);

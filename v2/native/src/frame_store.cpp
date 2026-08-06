@@ -39,6 +39,21 @@ FrameStoreResult FrameStore::Insert(std::uint32_t frame, const CustomFrameOpV1& 
 
 FrameStoreResult FrameStore::InsertAs(std::uint32_t frame, const CustomFrameOpV1& operation,
                                       std::uint32_t current_frame, FrameSlotState state) {
+    const FrameStoreResult validation = ValidateInsertAs(frame, operation, current_frame, state);
+    if (validation != FrameStoreResult::Inserted) return validation;
+    auto& slot = slots_[frame % slots_.size()];
+    slot = {};
+    slot.absolute_frame = frame;
+    slot.operation = operation;
+    slot.state = state;
+    AdvanceThrough();
+    return FrameStoreResult::Inserted;
+}
+
+FrameStoreResult FrameStore::ValidateInsertAs(std::uint32_t frame,
+                                              const CustomFrameOpV1& operation,
+                                              std::uint32_t current_frame,
+                                              FrameSlotState state) const {
     if (!IsCanonicalOperation(operation) || state == FrameSlotState::Empty ||
         state == FrameSlotState::Consumed) return FrameStoreResult::InvalidOperation;
     if (static_cast<std::uint64_t>(frame) >
@@ -48,7 +63,7 @@ FrameStoreResult FrameStore::InsertAs(std::uint32_t frame, const CustomFrameOpV1
     if (current_frame > kFrameHistoryWindow && frame < current_frame - kFrameHistoryWindow) {
         return FrameStoreResult::Window;
     }
-    auto& slot = slots_[frame % slots_.size()];
+    const auto& slot = slots_[frame % slots_.size()];
     if (slot.state != FrameSlotState::Empty && slot.absolute_frame == frame) {
         if (slot.state == FrameSlotState::Consumed) return FrameStoreResult::StateViolation;
         return std::memcmp(&slot.operation, &operation, sizeof(operation)) == 0 &&
@@ -58,12 +73,36 @@ FrameStoreResult FrameStore::InsertAs(std::uint32_t frame, const CustomFrameOpV1
     if (slot.state != FrameSlotState::Empty && slot.state != FrameSlotState::Consumed) {
         return FrameStoreResult::Capacity;
     }
-    slot = {};
-    slot.absolute_frame = frame;
-    slot.operation = operation;
-    slot.state = state;
-    AdvanceThrough();
     return FrameStoreResult::Inserted;
+}
+
+FrameStoreResult FrameStore::InsertBatchAtomic(std::uint32_t first_frame,
+                                               const CustomFrameOpV1* operations,
+                                               std::uint16_t count,
+                                               std::uint32_t current_frame) {
+    if (!operations || count == 0 || count > kMaxBatchRecords ||
+        first_frame > UINT32_MAX - (count - 1u)) {
+        return FrameStoreResult::Overflow;
+    }
+    std::array<FrameStoreResult, kMaxBatchRecords> decisions{};
+    bool inserted = false;
+    for (std::uint16_t index = 0; index < count; ++index) {
+        decisions[index] = ValidateInsertAs(first_frame + index, operations[index],
+                                            current_frame, insertion_state_);
+        if (decisions[index] != FrameStoreResult::Inserted &&
+            decisions[index] != FrameStoreResult::Duplicate) {
+            return decisions[index];
+        }
+        inserted = inserted || decisions[index] == FrameStoreResult::Inserted;
+    }
+    for (std::uint16_t index = 0; index < count; ++index) {
+        if (decisions[index] == FrameStoreResult::Inserted &&
+            InsertAs(first_frame + index, operations[index], current_frame,
+                     insertion_state_) != FrameStoreResult::Inserted) {
+            return FrameStoreResult::StateViolation;
+        }
+    }
+    return inserted ? FrameStoreResult::Inserted : FrameStoreResult::Duplicate;
 }
 
 FrameStoreResult FrameStore::Transition(std::uint32_t frame, FrameSlotState expected,
@@ -105,11 +144,16 @@ bool FrameStore::CanInsertAt(std::uint32_t frame) const {
            slot.absolute_frame == frame;
 }
 
+bool FrameStore::CanConsume(std::uint32_t frame) const {
+    const auto& slot = slots_[frame % slots_.size()];
+    return slot.absolute_frame == frame &&
+           (slot.state == FrameSlotState::SealedLocal ||
+            slot.state == FrameSlotState::ReceivedRemote);
+}
+
 FrameStoreResult FrameStore::Consume(std::uint32_t frame) {
     auto& slot = slots_[frame % slots_.size()];
-    if (slot.absolute_frame != frame ||
-        (slot.state != FrameSlotState::SealedLocal &&
-         slot.state != FrameSlotState::ReceivedRemote)) {
+    if (!CanConsume(frame)) {
         return FrameStoreResult::Missing;
     }
     slot.state = FrameSlotState::Consumed;

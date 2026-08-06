@@ -3,11 +3,18 @@
 namespace isaac_sync::v2 {
 
 DispatchExecutionResult ExecuteDeterministicDispatch(
-    std::uint32_t frame, const std::array<CustomFrameOpV1, 2>& operations,
+    std::uint32_t frame,
+    const std::array<CustomFrameOpV1, kMaximumPeerCount>& operations,
+    std::uint16_t peer_count,
     IHandlerInvoker& invoker, IOriginalDispatch& original,
     void* self, std::uint32_t argument) {
     DispatchExecutionResult result{};
-    for (std::uint32_t slot = 0; slot < operations.size(); ++slot) {
+    if (peer_count < 2 || peer_count > operations.size()) {
+        result.error = ErrorCode::DispatchStateViolation;
+        result.original_result = original.Call(self, argument);
+        return result;
+    }
+    for (std::uint32_t slot = 0; slot < peer_count; ++slot) {
         const auto& operation = operations[slot];
         if (IsNoOp(operation)) continue;
         const HandlerInvokeResult invoke = operation.port == 0

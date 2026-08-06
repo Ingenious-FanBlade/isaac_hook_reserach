@@ -156,7 +156,7 @@ internal static class InjectorService
             if (!Path.GetFileName(image).Equals("isaac-ng.exe", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("所选 PID 不是 isaac-ng.exe。");
             if (!Is32BitTarget(process))
-                throw new InvalidOperationException("目标不是 x86 进程；V2/M4 仅支持 32 位 isaac-ng.exe。");
+                throw new InvalidOperationException("目标不是 x86 进程；V2/M5 仅支持 32 位 isaac-ng.exe。");
             return process;
         }
         catch

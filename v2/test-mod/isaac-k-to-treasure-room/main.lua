@@ -1,7 +1,7 @@
 local KToTreasureRoom = RegisterMod("K to Treasure Room", 1)
 local game = Game()
 
--- This manifest must be byte-for-byte identical on both M4 peers.
+-- This manifest must be byte-for-byte identical on all M5 peers.
 local SYNC_ID = "dev.isaacsync.k-to-treasure-room"
 local SYNC_VERSION = 1
 local PORT = 0x1202
@@ -66,7 +66,10 @@ local function moveAllPlayersToTreasureRoom(roomIndex)
 end
 
 local function onSyncOperation(senderSlot, opcode, payload, frame)
-    if senderSlot ~= 0 and senderSlot ~= 1 then
+    local peerCount = Isaac.Sync.GetPeerCount()
+    if type(peerCount) ~= "number" or math.type(peerCount) ~= "integer" or
+       type(senderSlot) ~= "number" or math.type(senderSlot) ~= "integer" or
+       senderSlot < 0 or senderSlot >= peerCount then
         log("Ignored operation with invalid sender slot " .. tostring(senderSlot))
         return
     end
@@ -92,7 +95,7 @@ local function getSync()
     local sync = Isaac.Sync
     if type(sync) ~= "table" or type(sync.Register) ~= "function" or
        type(sync.Start) ~= "function" or type(sync.IsActive) ~= "function" or
-       type(sync.Send) ~= "function" then
+       type(sync.GetPeerCount) ~= "function" or type(sync.Send) ~= "function" then
         return nil
     end
 

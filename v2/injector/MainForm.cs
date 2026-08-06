@@ -47,7 +47,7 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "Isaac Sync V2 注入器 — M4 deterministic Lua dispatch";
+        Text = "Isaac Sync V2 注入器 — M5 multi-peer deterministic dispatch";
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(980, 680);
         Size = new Size(1180, 820);
@@ -75,7 +75,7 @@ internal sealed class MainForm : Form
 
         var warning = new Label
         {
-            Text = "重要：双方必须均部署 out/M4 的相同 DLL、GUI 与 Mod（protocol v2 / IPC ABI 3）；不得与 M3 混用。",
+            Text = "重要：全部 2–4 端必须部署 out/M5 的相同 DLL、GUI 与 Mod（protocol v3 / IPC ABI 4）；不得与 M4 混用。",
             AutoSize = true, Dock = DockStyle.Fill, ForeColor = Color.DarkRed,
             Font = new Font(SystemFonts.DefaultFont, FontStyle.Bold), Padding = new Padding(4, 4, 4, 8),
         };
@@ -101,7 +101,7 @@ internal sealed class MainForm : Form
         controlGrid.Controls.Add(_browse, 3, 1);
         controls.Controls.Add(controlGrid);
 
-        var status = new GroupBox { Text = "V2/M4 运行监控（Start/Send 仅由 Mod 发起）", Dock = DockStyle.Top, AutoSize = true };
+        var status = new GroupBox { Text = "V2/M5 群组监控（Start/Send 仅由 Mod 发起）", Dock = DockStyle.Top, AutoSize = true };
         var statusGrid = new TableLayoutPanel
         {
             Dock = DockStyle.Fill, AutoSize = true, ColumnCount = 4, Padding = new Padding(8),
@@ -283,12 +283,19 @@ internal sealed class MainForm : Form
             _runtime.Text = RuntimeText(s.Runtime);
             _compatibility.Text = CompatibilityText(s.Compatibility);
             _backend.Text = $"{BackendText(s.Backend)} / {FrameText(s.OnlineFrame)}";
-            _peers.Text = $"本地 {PeerText(s.LocalPeerToken)} / 远端 {PeerText(s.RemotePeerToken)}";
+            _peers.Text = s.PeerCount is < 2 or > 4
+                ? "roster 未冻结"
+                : $"N={s.PeerCount} local=S{SlotText(s.LocalSlot)} coord=S{SlotText(s.CoordinatorSlot)} · " +
+                  SlotSummary(s.PeerCount, slot => $"S{slot}:{PeerText(s.PeerTokens[slot])}");
             _manifest.Text = $"{s.ManifestCount} 项 / {ShortHash(s.ManifestHash)} / handler={s.HandlerInvocations}";
-            _sessionInfo.Text = $"{ShortHash(s.SessionId)} / activation {FrameText(s.ActivationFrame)}";
-            _progress.Text = $"sealed {FrameText(s.SealedThrough)} · recv {FrameText(s.ReceivedThrough)} · consumed {FrameText(s.ConsumedThrough)}";
-            _packets.Text = $"包 ↑{s.PacketsSent} ↓{s.PacketsReceived} 拒{s.PacketsRejected} · 批 ↑{s.BatchesSent} ↓{s.BatchesReceived}";
-            _records.Text = $"↑{s.RecordsSent} ↓{s.RecordsReceived} · duplicate {s.DuplicateRecords}";
+            _sessionInfo.Text = $"{ShortHash(s.SessionId)} / activation {FrameText(s.ActivationFrame)} · " +
+                $"frozen=0x{s.FrozenSlotMask:X} ready=0x{s.ActivationReadyMask:X} fanout=0x{s.FanoutPendingMask:X}";
+            _progress.Text = $"sealed {FrameText(s.SealedThrough)} · min recv {FrameText(s.ReceivedThrough)} · consumed {FrameText(s.ConsumedThrough)} · " +
+                SlotSummary(s.PeerCount, slot => $"S{slot}:{FrameText(s.ReceivedThroughBySlot[slot])}");
+            _packets.Text = $"包 ↑{s.PacketsSent} ↓{s.PacketsReceived} 拒{s.PacketsRejected} · 批 ↑{s.BatchesSent} ↓{s.BatchesReceived} · " +
+                SlotSummary(s.PeerCount, slot => $"S{slot}↑{s.PacketsSentBySlot[slot]}/↓{s.PacketsReceivedBySlot[slot]}");
+            _records.Text = $"↑{s.RecordsSent} ↓{s.RecordsReceived} · duplicate {s.DuplicateRecords} · retry {s.FanoutRetryCount} · " +
+                SlotSummary(s.PeerCount, slot => $"S{slot}:R{s.RecordsReceivedBySlot[slot]}/D{s.HandlerInvocationsBySlot[slot]}");
             _operations.Text = $"接受{s.SendAccepted} 拒绝{s.SendRejected} · pending {s.PendingLocalRecords} · 非空↑{s.NonEmptySent} ↓{s.NonEmptyReceived} · last target {FrameText(s.LastSendTarget)} / err {s.LastSendRejectError}";
             _dispatch.Text = $"handler {s.HandlerInvocations} / fail {s.DispatchFailures} · guard {s.DispatchGuard}@{FrameText(s.DispatchGuardFrame)} · last {FrameText(s.LastDispatchFrame)}/S{(s.LastDispatchSlot == uint.MaxValue ? "—" : s.LastDispatchSlot)} P{s.LastDispatchPort:X4} O{s.LastDispatchOpcode} V{s.LastDispatchPayload}";
             _stall.Text = $"frame {FrameText(s.StallFrame)} · retry {s.StallRetries} · {s.StallCurrentMs}ms / 总{s.StallTotalMs}ms / 最大{s.StallMaxMs}ms";
@@ -298,6 +305,8 @@ internal sealed class MainForm : Form
             _footer.Text = $"PID {_sessionPid} · {s.Status} · 覆盖事件 {s.OverwrittenEvents} · {Path.GetFileName(_session.LogPath)}";
             foreach (IpcEventRecord item in poll.Events)
                 AppendLog($"#{item.Sequence} F={item.OnlineFrame} T={item.Type} M={item.MessageSequence}" +
+                    (item.RecipientSlot == uint.MaxValue ? $" S{SlotText(item.SenderSlot)}" :
+                        $" S{SlotText(item.SenderSlot)}→S{SlotText(item.RecipientSlot)}") +
                     (item.Port == 0 ? string.Empty : $" op=({item.OperationFrame},S{item.SenderSlot},{item.Port:X4},{item.Opcode},{item.Payload})") +
                     $" {item.Message}");
         }
@@ -313,6 +322,13 @@ internal sealed class MainForm : Form
         }
         UpdateButtons();
     }
+
+    private static string SlotText(uint slot) => slot == uint.MaxValue ? "—" : slot.ToString();
+
+    private static string SlotSummary(uint peerCount, Func<int, string> formatter) =>
+        peerCount is >= 2 and <= 4
+            ? string.Join(" ", Enumerable.Range(0, (int)peerCount).Select(formatter))
+            : "—";
 
     private static string RuntimeText(RuntimeState state) => state switch
     {

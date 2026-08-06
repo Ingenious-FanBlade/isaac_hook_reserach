@@ -10,10 +10,19 @@
 
 namespace isaac_sync::v2 {
 
-constexpr std::uint16_t kProtocolVersion = 2;
+constexpr std::uint16_t kProtocolVersion = 3;
 constexpr std::uint8_t kCustomChannel = 0xFD;
 constexpr std::uint16_t kLeadFrames = 12;
 constexpr std::uint16_t kMaxBatchRecords = 16;
+constexpr std::uint16_t kMaximumPeerCount = 4;
+constexpr std::uint16_t kFullMeshTopologyId = 1;
+constexpr std::uint32_t kCapabilityMultiPeerMesh = 1u << 0;
+constexpr std::uint32_t kCapabilityGroupActivationCommit = 1u << 1;
+constexpr std::uint32_t kCapabilitySenderCommittedFrameBatch = 1u << 2;
+constexpr std::uint32_t kRequiredCapabilities = kCapabilityMultiPeerMesh |
+                                                 kCapabilityGroupActivationCommit |
+                                                 kCapabilitySenderCommittedFrameBatch;
+constexpr std::uint16_t kPacketFlagSenderCommitted = 1u << 0;
 constexpr std::uint32_t kMaxFutureWindow = 1024;
 constexpr std::uint32_t kFrameHistoryWindow = 32;
 constexpr std::size_t kPacketBufferSize = 512;
@@ -24,10 +33,11 @@ enum class MessageKind : std::uint8_t {
     Hello = 1,
     HelloAck = 2,
     Activate = 3,
-    ActivateAck = 4,
+    ActivateReady = 4,
     FrameBatch = 5,
     Abort = 6,
     Goodbye = 7,
+    ActivateCommit = 8,
 };
 
 #pragma pack(push, 1)
@@ -145,12 +155,13 @@ std::uint32_t Crc32(const void* data, std::size_t size);
 bool IsKnownMessageKind(std::uint8_t value);
 bool EncodePacket(MessageKind kind, const SessionId& session, std::uint64_t sender_steam_id,
                   std::uint64_t sequence, const void* payload, std::uint16_t payload_size,
-                  PacketBuffer& output);
+                  std::uint16_t flags, PacketBuffer& output);
 PacketError DecodePacket(const void* packet, std::size_t packet_size,
                          const PacketExpectations& expected, DecodedPacket& output);
 bool EncodeFrameBatch(const SessionId& session, std::uint64_t sender_steam_id,
                       std::uint64_t sequence, std::uint32_t first_frame,
-                      const CustomFrameOpV1* records, std::uint16_t count, PacketBuffer& output);
+                      const CustomFrameOpV1* records, std::uint16_t count,
+                      bool sender_committed, PacketBuffer& output);
 FrameBatchError DecodeFrameBatch(const DecodedPacket& packet, DecodedFrameBatch& output);
 
 bool Sha256(const void* data, std::size_t size, Hash256& output);
@@ -158,6 +169,9 @@ bool CanonicalizeManifest(const std::vector<ManifestEntry>& entries,
                           std::vector<std::uint8_t>& serialized, std::string& error);
 bool ComputeManifestHash(const std::vector<ManifestEntry>& entries, Hash256& output,
                          std::string& error);
-bool ComputeRosterHash(std::uint64_t first, std::uint64_t second, Hash256& output);
+bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids, std::uint16_t peer_count,
+                       Hash256& output);
+bool ComputePeerToken(const SessionId& session, std::uint64_t steam_id,
+                      std::uint64_t& output);
 
 } // namespace isaac_sync::v2

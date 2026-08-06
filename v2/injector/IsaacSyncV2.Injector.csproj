@@ -11,7 +11,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
-    <OutputPath>$(MSBuildThisFileDirectory)..\..\out\M4\$(Configuration)\</OutputPath>
+    <OutputPath>$(MSBuildThisFileDirectory)..\..\out\M5\$(Configuration)\</OutputPath>
     <AssemblyName>IsaacSyncV2.Injector</AssemblyName>
     <RootNamespace>IsaacSyncV2.Injector</RootNamespace>
   </PropertyGroup>

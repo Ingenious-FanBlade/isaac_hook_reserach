@@ -2,13 +2,14 @@
 
 #include "session.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
 namespace isaac_sync::v2 {
 
 constexpr int kSteamReliableSendMode = 2;
-constexpr std::uint32_t kSteamDrainLimit = 64;
+constexpr std::uint32_t kSteamDrainLimit = 256;
 
 class ISteamNetworking006Api {
 public:
@@ -35,19 +36,34 @@ enum class SteamDrainResult {
     ConsumerRejected,
 };
 
-class SteamSidecarTransport final : public ISessionTransport {
+class SteamSidecarMeshTransport final : public IGroupTransport {
 public:
-    SteamSidecarTransport(ISteamNetworking006Api& api, std::uint64_t remote_steam_id)
-        : api_(api), remote_steam_id_(remote_steam_id) {}
+    SteamSidecarMeshTransport(
+        ISteamNetworking006Api& api,
+        const std::array<std::uint64_t, kMaximumPeerCount>& steam_ids,
+        std::uint16_t peer_count, std::uint16_t local_slot)
+        : api_(api), steam_ids_(steam_ids), peer_count_(peer_count),
+          local_slot_(local_slot) {}
 
-    bool Send(const PacketBuffer& packet) override;
+    bool Send(std::uint16_t recipient_slot, const PacketBuffer& packet) override;
     SteamDrainResult Drain(ISteamPacketConsumer& consumer,
                            std::uint32_t maximum_packets = kSteamDrainLimit,
                            std::uint32_t* drained_packets = nullptr);
+    std::uint16_t FindCurrentSlot(std::uint64_t steam_id) const;
+    void SetRetiredRoster(
+        const std::array<std::uint64_t, kMaximumPeerCount>& steam_ids,
+        std::uint16_t peer_count, std::uint16_t local_slot);
 
 private:
+    bool IsRetiredSender(std::uint64_t steam_id) const;
+
     ISteamNetworking006Api& api_;
-    std::uint64_t remote_steam_id_ = 0;
+    std::array<std::uint64_t, kMaximumPeerCount> steam_ids_{};
+    std::array<std::uint64_t, kMaximumPeerCount> retired_steam_ids_{};
+    std::uint16_t peer_count_ = 0;
+    std::uint16_t local_slot_ = UINT16_MAX;
+    std::uint16_t retired_peer_count_ = 0;
+    std::uint16_t retired_local_slot_ = UINT16_MAX;
 };
 
 } // namespace isaac_sync::v2

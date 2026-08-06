@@ -55,6 +55,10 @@ public:
                             std::uint32_t current_frame);
     FrameStoreResult InsertAs(std::uint32_t frame, const CustomFrameOpV1& operation,
                               std::uint32_t current_frame, FrameSlotState state);
+    FrameStoreResult InsertBatchAtomic(std::uint32_t first_frame,
+                                       const CustomFrameOpV1* operations,
+                                       std::uint16_t count,
+                                       std::uint32_t current_frame);
     FrameStoreResult Transition(std::uint32_t frame, FrameSlotState expected,
                                 FrameSlotState desired);
     bool Contains(std::uint32_t frame) const;
@@ -62,6 +66,7 @@ public:
     const CustomFrameOpV1* FindAny(std::uint32_t frame) const;
     FrameSlotState StateOf(std::uint32_t frame) const;
     bool CanInsertAt(std::uint32_t frame) const;
+    bool CanConsume(std::uint32_t frame) const;
     FrameStoreResult Consume(std::uint32_t frame);
     // Records before activation were exchanged only to warm the sidecar and
     // are never consumed by the ACTIVE ready gate. Free their ring slots.
@@ -72,6 +77,10 @@ public:
     std::uint32_t DisplayThrough() const { return has_through_ ? through_ : UINT32_MAX; }
 
 private:
+    FrameStoreResult ValidateInsertAs(std::uint32_t frame,
+                                      const CustomFrameOpV1& operation,
+                                      std::uint32_t current_frame,
+                                      FrameSlotState state) const;
     void AdvanceThrough();
 
     std::array<FrameSlotV2, kFrameStoreCapacity> slots_{};
@@ -91,6 +100,7 @@ public:
     bool Contains(std::uint32_t frame) const { return store_.Contains(frame); }
     const CustomFrameOpV1* Find(std::uint32_t frame) const { return store_.Find(frame); }
     FrameStoreResult Consume(std::uint32_t frame);
+    bool CanConsume(std::uint32_t frame) const { return store_.CanConsume(frame); }
     std::uint32_t RetireBefore(std::uint32_t first_retained_frame) {
         return store_.RetireBefore(first_retained_frame);
     }

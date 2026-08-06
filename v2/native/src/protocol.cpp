@@ -92,15 +92,18 @@ std::uint32_t Crc32(const void* data, std::size_t size) {
 
 bool IsKnownMessageKind(std::uint8_t value) {
     return value >= static_cast<std::uint8_t>(MessageKind::Hello) &&
-           value <= static_cast<std::uint8_t>(MessageKind::Goodbye);
+           value <= static_cast<std::uint8_t>(MessageKind::ActivateCommit);
 }
 
 bool EncodePacket(MessageKind kind, const SessionId& session, std::uint64_t sender_steam_id,
-                  std::uint64_t sequence, const void* payload, std::uint16_t payload_size,
-                  PacketBuffer& output) {
+                   std::uint64_t sequence, const void* payload, std::uint16_t payload_size,
+                   std::uint16_t flags, PacketBuffer& output) {
     const std::size_t total_size = sizeof(SidecarHeaderV1) + payload_size;
+    const bool frame_batch = kind == MessageKind::FrameBatch;
     if (!IsKnownMessageKind(static_cast<std::uint8_t>(kind)) || !sender_steam_id || !sequence ||
-        total_size > output.bytes.size() || (payload_size && !payload)) {
+        total_size > output.bytes.size() || (payload_size && !payload) ||
+        (!frame_batch && flags != 0) ||
+        (frame_batch && (flags & ~kPacketFlagSenderCommitted) != 0)) {
         return false;
     }
     output = {};
@@ -113,6 +116,7 @@ bool EncodePacket(MessageKind kind, const SessionId& session, std::uint64_t send
     header.sender_steam_id = sender_steam_id;
     header.message_sequence = sequence;
     header.payload_size = payload_size;
+    header.flags = flags;
     std::memcpy(output.bytes.data(), &header, sizeof(header));
     if (payload_size) std::memcpy(output.bytes.data() + sizeof(header), payload, payload_size);
     header.crc32 = PacketCrc(output.bytes.data(), payload_size);
@@ -135,7 +139,11 @@ PacketError DecodePacket(const void* packet, std::size_t packet_size,
         return PacketError::Version;
     }
     if (!IsKnownMessageKind(header.kind)) return PacketError::Kind;
-    if (header.flags != 0) return PacketError::Flags;
+    if (header.kind == static_cast<std::uint8_t>(MessageKind::FrameBatch)) {
+        if ((header.flags & ~kPacketFlagSenderCommitted) != 0) return PacketError::Flags;
+    } else if (header.flags != 0) {
+        return PacketError::Flags;
+    }
     if (packet_size != sizeof(header) + header.payload_size) return PacketError::PayloadSize;
     const bool unbound_hello = expected.allow_unbound_hello && !expected.session &&
         header.kind == static_cast<std::uint8_t>(MessageKind::Hello) &&
@@ -159,8 +167,9 @@ PacketError DecodePacket(const void* packet, std::size_t packet_size,
 }
 
 bool EncodeFrameBatch(const SessionId& session, std::uint64_t sender_steam_id,
-                      std::uint64_t sequence, std::uint32_t first_frame,
-                      const CustomFrameOpV1* records, std::uint16_t count, PacketBuffer& output) {
+                       std::uint64_t sequence, std::uint32_t first_frame,
+                       const CustomFrameOpV1* records, std::uint16_t count,
+                       bool sender_committed, PacketBuffer& output) {
     if (!records || count == 0 || count > kMaxBatchRecords) return false;
     std::array<std::uint8_t, sizeof(FrameBatchPrefixV1) +
         kMaxBatchRecords * sizeof(CustomFrameOpV1)> payload{};
@@ -171,7 +180,8 @@ bool EncodeFrameBatch(const SessionId& session, std::uint64_t sender_steam_id,
     const auto payload_size = static_cast<std::uint16_t>(
         sizeof(prefix) + static_cast<std::size_t>(count) * sizeof(CustomFrameOpV1));
     return EncodePacket(MessageKind::FrameBatch, session, sender_steam_id, sequence,
-                        payload.data(), payload_size, output);
+                        payload.data(), payload_size,
+                        sender_committed ? kPacketFlagSenderCommitted : 0, output);
 }
 
 FrameBatchError DecodeFrameBatch(const DecodedPacket& packet, DecodedFrameBatch& output) {
@@ -280,15 +290,35 @@ bool ComputeManifestHash(const std::vector<ManifestEntry>& entries, Hash256& out
            Sha256(serialized.data(), serialized.size(), output);
 }
 
-bool ComputeRosterHash(std::uint64_t first, std::uint64_t second, Hash256& output) {
-    if (!first || !second || first == second) return false;
-    if (second < first) std::swap(first, second);
+bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids, std::uint16_t peer_count,
+                       Hash256& output) {
+    if (!sorted_steam_ids || peer_count < 2 || peer_count > kMaximumPeerCount) return false;
     std::vector<std::uint8_t> bytes;
-    static constexpr char prefix[] = "steam-v1";
-    bytes.insert(bytes.end(), prefix, prefix + sizeof(prefix) - 1);
-    AppendU64(bytes, first);
-    AppendU64(bytes, second);
+    AppendU16(bytes, peer_count);
+    std::uint64_t previous = 0;
+    for (std::uint16_t slot = 0; slot < peer_count; ++slot) {
+        const std::uint64_t current = sorted_steam_ids[slot];
+        if (!current || (slot != 0 && current <= previous)) return false;
+        AppendU64(bytes, current);
+        previous = current;
+    }
     return Sha256(bytes.data(), bytes.size(), output);
+}
+
+bool ComputePeerToken(const SessionId& session, std::uint64_t steam_id,
+                      std::uint64_t& output) {
+    output = 0;
+    if (!steam_id) return false;
+    std::vector<std::uint8_t> bytes;
+    static constexpr char domain[] = "IsaacSyncV2/M5/peer-token";
+    bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
+    bytes.insert(bytes.end(), session.begin(), session.end());
+    AppendU64(bytes, steam_id);
+    Hash256 hash{};
+    if (!Sha256(bytes.data(), bytes.size(), hash)) return false;
+    for (unsigned shift = 0; shift < 64; shift += 8)
+        output |= static_cast<std::uint64_t>(hash[shift / 8]) << shift;
+    return true;
 }
 
 } // namespace isaac_sync::v2

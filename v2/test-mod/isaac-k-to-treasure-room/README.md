@@ -1,7 +1,7 @@
-# K to Treasure Room (Isaac Sync M4)
+# K to Treasure Room (Isaac Sync M5)
 
-Install this exact directory on **both** peers, enable the Mod on both sides,
-inject the same M4 Release DLL, and wait until Isaac Sync becomes `ACTIVE`.
+Install this exact directory on **all 2–4 peers**, enable the Mod everywhere,
+inject the same M5 Release DLL, and wait until Isaac Sync becomes `ACTIVE`.
 Pressing `K` on either peer queues one deterministic operation. At its target
 frame, both games validate the supplied room index and teleport every local
 co-op player to the Treasure Room.
@@ -16,7 +16,7 @@ opcode  = 1
 payload = Treasure Room SafeGridIndex
 ```
 
-Do not enable the M4 smoke Mod at the same time: M4 freezes its manifest when
+Do not enable the M5 smoke Mod at the same time: M5 freezes its manifest when
 the first Mod calls `Isaac.Sync.Start`, so independent Mods cannot both
 register without a shared bootstrap. This Mod is intended to be the only
 Isaac.Sync Mod in the session.

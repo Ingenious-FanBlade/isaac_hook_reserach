@@ -11,6 +11,8 @@
 - [custom-sync-v1-design.md](docs/custom-sync-v1-design.md)：Steam 两 peer 首版的实现规格、正式线协议、ready gate、Lua API、失败策略与验收计划。
 - [custom-sync-v2-design.md](docs/custom-sync-v2-design.md)：在 V1 基线上启用真实握手、no-op frame store、activation barrier 与 custom ready gate 的 M3 增量规格。
 - [custom-sync-v2-m4-design.md](docs/custom-sync-v2-m4-design.md)：在已验证 M3 基线上启用 protocol v2、整数 `Send`、pending frame record 与确定性 Lua handler 分发的 M4 规格。
+- [custom-sync-v2-m5-design.md](docs/custom-sync-v2-m5-design.md)：将 V2 扩展到 protocol v3、2–4 peer full-mesh、群组 activation barrier、IPC ABI 4 与 group analyzer 的 M5 规格。
+- [isaac-sync-lua-api.md](docs/isaac-sync-lua-api.md)：面向 Mod 作者的当前 M5 Lua API 参考，以及 M6 派生 port 与浮点 payload 的迁移预览。
 - [custom-sync-runtime-analysis.md](docs/custom-sync-runtime-analysis.md)：当前运行实例的 RVA、Steam/EOS 后端证据、无断点注入探针、实际运行结果与动态验收条件。
 
 本 README 保留完整的历史分析记录和原始上下文；上述文档是按主题整理的入口，不以旧 VA 作为版本无关定位依据。

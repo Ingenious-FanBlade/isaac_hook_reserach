@@ -1,0 +1,58 @@
+#pragma once
+
+#include <Windows.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace isaac_sync::v2::runtime {
+
+using LuaPcallkFn = int(__cdecl *)(void*, int, int, int, std::intptr_t, void*);
+using LuaCFunction = int(__cdecl *)(void*);
+using LuaCheckStackFn = int(__cdecl *)(void*, int);
+using LuaGetTopFn = int(__cdecl *)(void*);
+using LuaSetTopFn = void(__cdecl *)(void*, int);
+using LuaTypeFn = int(__cdecl *)(void*, int);
+using LuaCreateTableFn = void(__cdecl *)(void*, int, int);
+using LuaPushCClosureFn = void(__cdecl *)(void*, LuaCFunction, int);
+using LuaRawGetFn = int(__cdecl *)(void*, int);
+using LuaRawGetIFn = int(__cdecl *)(void*, int, std::int64_t);
+using LuaRawSetFn = void(__cdecl *)(void*, int);
+using LuaPushNilFn = void(__cdecl *)(void*);
+using LuaPushBooleanFn = void(__cdecl *)(void*, int);
+using LuaPushIntegerFn = void(__cdecl *)(void*, std::int64_t);
+using LuaPushStringFn = const char*(__cdecl *)(void*, const char*);
+using LuaToStringFn = const char*(__cdecl *)(void*, int, std::size_t*);
+using LuaToIntegerFn = std::int64_t(__cdecl *)(void*, int, int*);
+using LuaIsIntegerFn = int(__cdecl *)(void*, int);
+using LuaPushValueFn = void(__cdecl *)(void*, int);
+using LuaRefFn = int(__cdecl *)(void*, int);
+using LuaUnrefFn = void(__cdecl *)(void*, int, int);
+
+struct LuaAdapter {
+    LuaPcallkFn pcallk = nullptr;
+    LuaCheckStackFn checkstack = nullptr;
+    LuaGetTopFn gettop = nullptr;
+    LuaSetTopFn settop = nullptr;
+    LuaTypeFn type = nullptr;
+    LuaCreateTableFn createtable = nullptr;
+    LuaPushCClosureFn pushcclosure = nullptr;
+    LuaRawGetFn rawget = nullptr;
+    LuaRawGetIFn rawgeti = nullptr;
+    LuaRawSetFn rawset = nullptr;
+    LuaPushNilFn pushnil = nullptr;
+    LuaPushBooleanFn pushboolean = nullptr;
+    LuaPushIntegerFn pushinteger = nullptr;
+    LuaPushStringFn pushstring = nullptr;
+    LuaToStringFn tolstring = nullptr;
+    LuaToIntegerFn tointegerx = nullptr;
+    LuaIsIntegerFn isinteger = nullptr;
+    LuaPushValueFn pushvalue = nullptr;
+    LuaRefFn ref = nullptr;
+    LuaUnrefFn unref = nullptr;
+
+    bool Resolve();
+    bool IsResolved() const;
+};
+
+} // namespace isaac_sync::v2::runtime

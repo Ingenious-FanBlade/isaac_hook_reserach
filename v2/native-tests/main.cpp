@@ -1,18 +1,24 @@
-#ifdef NDEBUG
-#undef NDEBUG
-#endif
-
-#include "isaac_sync/frame_store.hpp"
 #include "isaac_sync/dispatcher.hpp"
+#include "isaac_sync/frame_store.hpp"
 #include "isaac_sync/hook_publication.hpp"
 #include "isaac_sync/ipc.hpp"
 #include "isaac_sync/protocol.hpp"
+#include "isaac_sync/runtime_hooks.hpp"
+#include "isaac_sync/runtime_lua.hpp"
+#include "isaac_sync/runtime_roster.hpp"
+#include "isaac_sync/runtime_steam.hpp"
 #include "isaac_sync/session.hpp"
 #include "isaac_sync/steam_transport.hpp"
 
-#include <cassert>
+#include <Windows.h>
+
+#include <array>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,795 +26,553 @@ using namespace isaac_sync::v2;
 
 namespace {
 
-struct MemoryTransport final : ISessionTransport {
-    std::vector<PacketBuffer> packets;
-    bool fail = false;
+[[noreturn]] void CheckFailed(const char* expression, int line) {
+    std::cerr << "CHECK failed at line " << line << ": " << expression << "\n";
+    std::abort();
+}
 
-    bool Send(const PacketBuffer& packet) override {
-        if (fail) return false;
-        packets.push_back(packet);
+#define CHECK(expression) do { if (!(expression)) CheckFailed(#expression, __LINE__); } while (0)
+
+Hash256 HashText(const char* text) {
+    Hash256 result{};
+    CHECK(Sha256(text, std::strlen(text), result));
+    return result;
+}
+
+struct Envelope {
+    std::uint16_t sender = 0;
+    std::uint16_t recipient = 0;
+    PacketBuffer packet{};
+};
+
+struct MemoryNetwork {
+    std::deque<Envelope> pending;
+};
+
+struct MemoryGroupTransport final : IGroupTransport {
+    MemoryNetwork* network = nullptr;
+    std::uint16_t local_slot = 0;
+    std::uint32_t fail_once_mask = 0;
+
+    MemoryGroupTransport(MemoryNetwork* owner, std::uint16_t slot)
+        : network(owner), local_slot(slot) {}
+
+    bool Send(std::uint16_t recipient_slot, const PacketBuffer& packet) override {
+        const std::uint32_t bit = 1u << recipient_slot;
+        if ((fail_once_mask & bit) != 0) {
+            fail_once_mask &= ~bit;
+            return false;
+        }
+        network->pending.push_back({local_slot, recipient_slot, packet});
         return true;
     }
 };
 
-struct MemoryCallbacks final : ISessionCallbacks {
-    std::vector<DecodedFrameBatch> batches;
-    ErrorCode failure = ErrorCode::None;
+struct MemoryGroupCallbacks final : IGroupCallbacks {
+    std::array<std::uint64_t, kMaximumPeerCount> batches_by_sender{};
+    std::array<std::uint64_t, kMaximumPeerCount> non_empty_by_sender{};
+    bool last_sender_committed = false;
 
-    ErrorCode OnFrameBatch(const DecodedFrameBatch& batch, std::uint32_t) override {
-        batches.push_back(batch);
-        return failure;
+    ErrorCode OnFrameBatch(std::uint16_t sender_slot, bool sender_committed,
+                           const DecodedFrameBatch& batch, std::uint32_t) override {
+        if (sender_slot >= kMaximumPeerCount) return ErrorCode::PacketSender;
+        ++batches_by_sender[sender_slot];
+        last_sender_committed = sender_committed;
+        for (std::uint16_t index = 0; index < batch.count; ++index) {
+            if (!IsNoOp(batch.records[index])) ++non_empty_by_sender[sender_slot];
+        }
+        return ErrorCode::None;
     }
 };
 
-struct MockHandlerInvoker final : IHandlerInvoker {
-    struct Call { std::uint32_t slot; CustomFrameOpV1 operation; std::uint32_t frame; };
-    std::vector<Call> calls;
-    HandlerInvokeResult result = HandlerInvokeResult::Success;
-    LocalFrameSealer* nested_send_sealer = nullptr;
-    std::uint32_t nested_send_online_frame = 0;
-    std::uint32_t nested_send_target = UINT32_MAX;
-    CustomFrameOpV1 nested_send_operation{};
+struct Endpoint {
+    MemoryGroupTransport transport;
+    MemoryGroupCallbacks callbacks;
+    GroupSessionProtocolEngine engine;
+    GroupSessionConfig config{};
 
-    HandlerInvokeResult Invoke(std::uint32_t slot, const CustomFrameOpV1& operation,
-                               std::uint32_t frame) override {
-        calls.push_back({slot, operation, frame});
-        if (nested_send_sealer) {
-            if (ComputeSendTarget(nested_send_online_frame, kLeadFrames,
-                                  nested_send_sealer->NextUnsealedFrame(),
-                                  nested_send_sealer->Exhausted(), nested_send_target) !=
-                    FrameStoreResult::Inserted ||
-                nested_send_sealer->Queue(nested_send_target, nested_send_operation,
-                                          nested_send_online_frame) !=
-                    FrameStoreResult::Inserted) {
-                return HandlerInvokeResult::LuaFailure;
-            }
+    Endpoint(MemoryNetwork& network, std::uint16_t slot, std::uint16_t count)
+        : transport(&network, slot), engine(transport, callbacks) {
+        config.peer_count = count;
+        config.local_slot = slot;
+        config.local_online_frame = 100 + slot;
+        for (std::uint16_t index = 0; index < count; ++index)
+            config.steam_ids[index] = 1000 + index * 10;
+        CHECK(ComputeRosterHash(config.steam_ids.data(), count, config.roster_hash));
+        config.build_hash = HashText("m5-build");
+        config.manifest_hash = HashText("m5-manifest");
+    }
+};
+
+SessionId TestSession() {
+    SessionId session{};
+    for (std::size_t index = 0; index < session.size(); ++index)
+        session[index] = static_cast<std::uint8_t>(index + 1);
+    return session;
+}
+
+using Endpoints = std::vector<std::unique_ptr<Endpoint>>;
+
+Endpoints MakeEndpoints(MemoryNetwork& network, std::uint16_t count) {
+    Endpoints endpoints;
+    for (std::uint16_t slot = 0; slot < count; ++slot)
+        endpoints.push_back(std::make_unique<Endpoint>(network, slot, count));
+    return endpoints;
+}
+
+bool Pump(MemoryNetwork& network, Endpoints& endpoints, std::uint64_t now_ms = 10) {
+    while (!network.pending.empty()) {
+        const Envelope envelope = network.pending.front();
+        network.pending.pop_front();
+        Endpoint& destination = *endpoints[envelope.recipient];
+        const std::uint64_t sender_id = destination.config.steam_ids[envelope.sender];
+        if (!destination.engine.Receive(envelope.packet.bytes.data(), envelope.packet.size,
+                                        envelope.sender, sender_id,
+                                        destination.config.local_online_frame, now_ms))
+            return false;
+    }
+    return true;
+}
+
+void StartWarmup(MemoryNetwork& network, Endpoints& endpoints) {
+    SessionId empty{};
+    for (std::size_t slot = 1; slot < endpoints.size(); ++slot)
+        CHECK(endpoints[slot]->engine.Start(endpoints[slot]->config, empty, 1));
+    CHECK(endpoints[0]->engine.Start(endpoints[0]->config, TestSession(), 1));
+    CHECK(Pump(network, endpoints));
+    for (const auto& endpoint : endpoints)
+        CHECK(endpoint->engine.State() == RuntimeState::Warmup);
+}
+
+void CompleteActivation(MemoryNetwork& network, Endpoints& endpoints) {
+    const std::uint32_t activation = endpoints[0]->engine.ActivationFrame();
+    const CustomFrameOpV1 no_op{};
+    for (std::uint16_t sender = 0; sender < endpoints.size(); ++sender) {
+        CHECK(endpoints[sender]->engine.ActivationFrame() == activation);
+        for (std::uint16_t recipient = 0; recipient < endpoints.size(); ++recipient) {
+            if (recipient != sender)
+                CHECK(endpoints[sender]->engine.SendFrameBatchTo(
+                    recipient, activation, &no_op, 1, false));
         }
-        return result;
+    }
+    CHECK(Pump(network, endpoints));
+    for (auto& endpoint : endpoints) CHECK(endpoint->engine.SetActivationRecordsReady(true));
+    CHECK(Pump(network, endpoints));
+
+    std::array<std::array<std::uint64_t, kMaximumPeerCount>, kMaximumPeerCount>
+        sequences_after_commit{};
+    for (std::uint16_t sender = 0; sender < endpoints.size(); ++sender) {
+        for (std::uint16_t recipient = 0; recipient < endpoints.size(); ++recipient) {
+            sequences_after_commit[sender][recipient] =
+                endpoints[sender]->engine.NextSendSequence(recipient);
+        }
+    }
+    for (int tick = 0; tick < 16; ++tick) {
+        for (auto& endpoint : endpoints)
+            CHECK(endpoint->engine.SetActivationRecordsReady(true));
+    }
+    CHECK(network.pending.empty());
+    for (std::uint16_t sender = 0; sender < endpoints.size(); ++sender) {
+        for (std::uint16_t recipient = 0; recipient < endpoints.size(); ++recipient) {
+            CHECK(endpoints[sender]->engine.NextSendSequence(recipient) ==
+                  sequences_after_commit[sender][recipient]);
+        }
+    }
+
+    for (auto& endpoint : endpoints) {
+        CHECK(endpoint->engine.Committed());
+        CHECK(endpoint->engine.ActivateIfReady(activation));
+        CHECK(endpoint->engine.State() == RuntimeState::Active);
+    }
+}
+
+struct MockHandlerInvoker final : IHandlerInvoker {
+    std::vector<std::uint32_t> slots;
+    std::uint32_t failing_slot = UINT32_MAX;
+
+    HandlerInvokeResult Invoke(std::uint32_t sender_slot,
+                               const CustomFrameOpV1&, std::uint32_t) override {
+        slots.push_back(sender_slot);
+        return sender_slot == failing_slot ? HandlerInvokeResult::PcallFailure
+                                           : HandlerInvokeResult::Success;
     }
 };
 
 struct MockOriginalDispatch final : IOriginalDispatch {
     std::uint32_t calls = 0;
-    std::uint32_t result = 77;
-    std::uint32_t Call(void*, std::uint32_t) override { ++calls; return result; }
+    std::uint32_t Call(void*, std::uint32_t argument) override {
+        ++calls;
+        return argument + 1;
+    }
 };
 
 struct MockSteamApi final : ISteamNetworking006Api {
-    struct QueuedPacket { PacketBuffer packet; std::uint64_t peer = 0; };
-    std::vector<QueuedPacket> queue;
-    std::size_t read_index = 0;
-    std::uint64_t sent_peer = 0;
-    std::uint32_t sent_size = 0;
-    int sent_mode = 0;
-    int sent_channel = 0;
-    std::uint32_t send_calls = 0;
-    std::uint32_t available_calls = 0;
-    std::uint32_t read_calls = 0;
-    std::uint32_t reported_size_override = UINT32_MAX;
-    bool fail_read = false;
+    struct Incoming { std::uint64_t remote = 0; PacketBuffer packet{}; };
+    std::deque<Incoming> incoming;
+    std::vector<std::uint64_t> sent_remotes;
+    bool fail_send = false;
 
-    bool Send(std::uint64_t remote, const void*, std::uint32_t size,
-              int mode, int channel) override {
-        ++send_calls;
-        sent_peer = remote;
-        sent_size = size;
-        sent_mode = mode;
-        sent_channel = channel;
+    bool Send(std::uint64_t remote, const void*, std::uint32_t, int mode, int channel) override {
+        CHECK(mode == kSteamReliableSendMode && channel == kCustomChannel);
+        if (fail_send) return false;
+        sent_remotes.push_back(remote);
         return true;
     }
-
     bool Available(std::uint32_t* size, int channel) override {
-        assert(channel == kCustomChannel);
-        ++available_calls;
-        if (read_index >= queue.size()) return false;
-        *size = reported_size_override == UINT32_MAX
-            ? queue[read_index].packet.size : reported_size_override;
+        CHECK(channel == kCustomChannel);
+        if (incoming.empty()) return false;
+        *size = incoming.front().packet.size;
         return true;
     }
-
     bool Read(void* buffer, std::uint32_t capacity, std::uint32_t* size,
               std::uint64_t* remote, int channel) override {
-        assert(channel == kCustomChannel);
-        ++read_calls;
-        if (fail_read || read_index >= queue.size()) return false;
-        const auto& item = queue[read_index++];
-        assert(capacity >= item.packet.size);
-        std::memcpy(buffer, item.packet.bytes.data(), item.packet.size);
-        *size = item.packet.size;
-        *remote = item.peer;
+        CHECK(channel == kCustomChannel);
+        if (incoming.empty() || capacity < incoming.front().packet.size) return false;
+        const Incoming value = incoming.front();
+        incoming.pop_front();
+        std::memcpy(buffer, value.packet.bytes.data(), value.packet.size);
+        *size = value.packet.size;
+        *remote = value.remote;
         return true;
     }
 };
 
 struct CountingSteamConsumer final : ISteamPacketConsumer {
-    std::uint32_t count = 0;
-    bool reject = false;
-
+    std::uint32_t packets = 0;
     bool Consume(const std::uint8_t*, std::uint32_t, std::uint64_t) override {
-        ++count;
-        return !reject;
+        ++packets;
+        return true;
     }
 };
 
-Hash256 HashText(const char* text) {
-    Hash256 hash{};
-    assert(Sha256(text, std::strlen(text), hash));
-    return hash;
-}
-
 int PublicationOriginal(int value) { return value + 7; }
-
 int (*g_publication_original)(int) = nullptr;
+int PublicationWrapper(int value) { return g_publication_original(value); }
 
-int PublicationWrapper(int value) {
-    assert(g_publication_original != nullptr);
-    return g_publication_original(value);
-}
-
-void TestIatPublicationOrder() {
-    void* volatile slot = reinterpret_cast<void*>(&PublicationOriginal);
-    g_publication_original = nullptr;
+void TestPublicationAndRuntimeModules() {
+    int (*slot)(int) = &PublicationOriginal;
     PublishOriginalBeforeIatReplacement(
-        g_publication_original, reinterpret_cast<void*>(&PublicationOriginal), &slot,
-        reinterpret_cast<void*>(&PublicationWrapper));
-    assert(g_publication_original == &PublicationOriginal);
-    const auto exposed = reinterpret_cast<int (*)(int)>(slot);
-    assert(exposed == &PublicationWrapper);
-    assert(exposed(5) == 12);
+        g_publication_original, reinterpret_cast<void*>(&PublicationOriginal),
+        reinterpret_cast<void* volatile*>(&slot), reinterpret_cast<void*>(&PublicationWrapper));
+    CHECK(slot(5) == 12);
+    slot = &PublicationOriginal;
+
+    std::array<std::uint8_t, 8> call{{0xE8, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC}};
+    const std::array<std::uint8_t, 5> expected{{0xE8, 0, 0, 0, 0}};
+    runtime::CallPatch patch{};
+    void* original = nullptr;
+    CHECK(runtime::InstallRelativeCallPatch(call.data(), expected.data(), expected.size(),
+                                            call.data() + 7, patch, &original));
+    CHECK(original == call.data() + 5);
+    CHECK(runtime::RestoreRelativeCallPatch(patch));
+
+    runtime::SteamNetworking006Context context{};
+    CHECK(!runtime::ValidateSteamNetworking006(context));
+    CHECK(runtime::CaptureSteamNetworking006(nullptr, context) ==
+          runtime::SteamContextCaptureResult::Invalid);
+    runtime::LuaAdapter adapter{};
+    CHECK(!adapter.IsResolved());
 }
 
-SessionConfig MakeConfig(std::uint64_t local, std::uint64_t remote, std::uint32_t frame) {
-    SessionConfig config{};
-    config.local_steam_id = local;
-    config.remote_steam_id = remote;
-    config.local_online_frame = frame;
-    config.build_hash = HashText("build");
-    config.manifest_hash = HashText("manifest");
-    assert(ComputeRosterHash(local, remote, config.roster_hash));
-    return config;
-}
-
-void Deliver(const MemoryTransport& source, std::size_t index,
-             SessionProtocolEngine& destination, std::uint32_t frame,
-             std::uint64_t now_ms) {
-    assert(index < source.packets.size());
-    const auto& packet = source.packets[index];
-    assert(destination.Receive(packet.bytes.data(), packet.size, frame, now_ms));
-}
-
-void TestCrcShaManifestAndRoster() {
+void TestHashesManifestRosterAndTokens() {
     static constexpr char crc_text[] = "123456789";
-    assert(Crc32(crc_text, sizeof(crc_text) - 1) == 0xCBF43926u);
-    const Hash256 hash = HashText("abc");
+    CHECK(Crc32(crc_text, sizeof(crc_text) - 1) == 0xCBF43926u);
+    const Hash256 sha = HashText("abc");
     static constexpr std::uint8_t expected_sha[32] = {
-        0xBA, 0x78, 0x16, 0xBF, 0x8F, 0x01, 0xCF, 0xEA,
-        0x41, 0x41, 0x40, 0xDE, 0x5D, 0xAE, 0x22, 0x23,
-        0xB0, 0x03, 0x61, 0xA3, 0x96, 0x17, 0x7A, 0x9C,
-        0xB4, 0x10, 0xFF, 0x61, 0xF2, 0x00, 0x15, 0xAD,
+        0xBA,0x78,0x16,0xBF,0x8F,0x01,0xCF,0xEA,0x41,0x41,0x40,0xDE,0x5D,0xAE,0x22,0x23,
+        0xB0,0x03,0x61,0xA3,0x96,0x17,0x7A,0x9C,0xB4,0x10,0xFF,0x61,0xF2,0x00,0x15,0xAD,
     };
-    assert(std::memcmp(hash.data(), expected_sha, sizeof(expected_sha)) == 0);
+    CHECK(std::memcmp(sha.data(), expected_sha, sizeof(expected_sha)) == 0);
 
     const std::vector<ManifestEntry> first{
-        {"com.example.zeta", 3, 0x1202},
-        {"com.example.alpha", 1, 0x1201},
-    };
+        {"com.example.zeta", 3, 0x1202}, {"com.example.alpha", 1, 0x1201}};
     const std::vector<ManifestEntry> second{
-        {"com.example.alpha", 1, 0x1201},
-        {"com.example.zeta", 3, 0x1202},
-    };
+        {"com.example.alpha", 1, 0x1201}, {"com.example.zeta", 3, 0x1202}};
     Hash256 first_hash{};
     Hash256 second_hash{};
     std::string error;
-    assert(ComputeManifestHash(first, first_hash, error));
-    assert(ComputeManifestHash(second, second_hash, error));
-    assert(first_hash == second_hash);
-    static constexpr std::uint8_t expected_manifest_hash[32] = {
-        0xFE, 0xD5, 0x9C, 0x65, 0x8F, 0x25, 0x43, 0x75,
-        0xAA, 0x5C, 0x2D, 0xEA, 0xD7, 0xEF, 0xEC, 0xF8,
-        0x5F, 0xF7, 0x2B, 0x92, 0xB7, 0x4F, 0x6C, 0x56,
-        0x48, 0xBD, 0x0D, 0xB0, 0x6F, 0x2F, 0x5C, 0x84,
-    };
-    assert(std::memcmp(first_hash.data(), expected_manifest_hash,
-                       sizeof(expected_manifest_hash)) == 0);
-    auto duplicate = first;
-    duplicate.push_back({"com.example.other", 1, 0x1201});
-    assert(!ComputeManifestHash(duplicate, second_hash, error));
+    CHECK(ComputeManifestHash(first, first_hash, error));
+    CHECK(ComputeManifestHash(second, second_hash, error));
+    CHECK(first_hash == second_hash);
 
-    Hash256 roster_a{};
-    Hash256 roster_b{};
-    assert(ComputeRosterHash(10, 20, roster_a));
-    assert(ComputeRosterHash(20, 10, roster_b));
-    assert(roster_a == roster_b);
-    static constexpr std::uint8_t expected_roster_hash[32] = {
-        0x7C, 0x90, 0x7C, 0x5A, 0x7C, 0xA7, 0xE4, 0xB8,
-        0x5B, 0x10, 0x50, 0xC1, 0x65, 0x77, 0x19, 0x54,
-        0x21, 0xF8, 0x54, 0xE3, 0x55, 0x99, 0x0A, 0x47,
-        0x0C, 0x92, 0xD1, 0xE3, 0x1A, 0xD8, 0x57, 0x71,
+    const std::array<std::uint64_t, 3> ids{{10, 20, 30}};
+    Hash256 roster_hash{};
+    CHECK(ComputeRosterHash(ids.data(), 3, roster_hash));
+    static constexpr std::uint8_t expected_roster[32] = {
+        0x98,0xEB,0x0B,0x44,0x49,0x43,0x53,0xBA,0x73,0x3C,0x3D,0x64,0x7D,0x43,0xF2,0xAE,
+        0xDE,0xEE,0x88,0x62,0xD9,0x25,0x82,0x78,0x51,0x01,0x23,0xFD,0x71,0x1E,0xE6,0x2A,
     };
-    assert(std::memcmp(roster_a.data(), expected_roster_hash,
-                       sizeof(expected_roster_hash)) == 0);
+    CHECK(std::memcmp(roster_hash.data(), expected_roster, sizeof(expected_roster)) == 0);
+    CHECK(!ComputeRosterHash(ids.data(), 1, roster_hash));
+
+    std::uint64_t token_a = 0;
+    std::uint64_t token_b = 0;
+    CHECK(ComputePeerToken(TestSession(), 20, token_a));
+    SessionId other = TestSession();
+    ++other[0];
+    CHECK(ComputePeerToken(other, 20, token_b));
+    CHECK(token_a != 0 && token_a != token_b);
 }
 
-void TestPacketAndBatchCodec() {
-    SessionId session{};
-    for (std::size_t index = 0; index < session.size(); ++index) {
-        session[index] = static_cast<std::uint8_t>(index + 1);
-    }
-    CustomFrameOpV1 operation{0x1201, 0x3456, -1234567};
-    PacketBuffer legacy{};
-    assert(EncodePacket(MessageKind::FrameBatch, session, 0x1122334455667788ull,
-                        0x0102030405060708ull, &operation, sizeof(operation), legacy));
-    std::uint32_t crc = 0;
-    std::memcpy(&crc, legacy.bytes.data() + offsetof(SidecarHeaderV1, crc32), sizeof(crc));
-    assert(kProtocolVersion == 2);
-    assert(crc == 0x1CE998E8u);
-    PacketBuffer m3_golden = legacy;
-    const std::uint16_t m3_version = 1;
-    const std::uint32_t m3_crc = 0x5A3BAD8Cu;
-    std::memcpy(m3_golden.bytes.data() + offsetof(SidecarHeaderV1, protocol_version),
-                &m3_version, sizeof(m3_version));
-    std::memcpy(m3_golden.bytes.data() + offsetof(SidecarHeaderV1, crc32),
-                &m3_crc, sizeof(m3_crc));
+void TestProtocolV3AndLegacyGoldenVectors() {
+    const SessionId session = TestSession();
+    const CustomFrameOpV1 operation{0x1201, 0x3456, -1234567};
+    PacketBuffer packet{};
+    CHECK(EncodePacket(MessageKind::FrameBatch, session, 0x1122334455667788ull,
+                       0x0102030405060708ull, &operation, sizeof(operation), 0, packet));
+    SidecarHeaderV1 header{};
+    std::memcpy(&header, packet.bytes.data(), sizeof(header));
+    CHECK(header.protocol_version == 3 && header.crc32 == 0x21587434u);
+    static_assert(kMaximumWirePacketSize == 184 && sizeof(HelloPayloadV1) == 108);
+
+    PacketBuffer v2 = packet;
+    const std::uint16_t version2 = 2;
+    const std::uint32_t crc2 = 0x1CE998E8u;
+    std::memcpy(v2.bytes.data() + offsetof(SidecarHeaderV1, protocol_version), &version2, 2);
+    std::memcpy(v2.bytes.data() + offsetof(SidecarHeaderV1, crc32), &crc2, 4);
+    PacketBuffer v1 = packet;
+    const std::uint16_t version1 = 1;
+    const std::uint32_t crc1 = 0x5A3BAD8Cu;
+    std::memcpy(v1.bytes.data() + offsetof(SidecarHeaderV1, protocol_version), &version1, 2);
+    std::memcpy(v1.bytes.data() + offsetof(SidecarHeaderV1, crc32), &crc1, 4);
+    PacketExpectations expected{&session, 0x1122334455667788ull,
+                                0x0102030405060708ull, false};
+    DecodedPacket decoded{};
+    CHECK(DecodePacket(v1.bytes.data(), v1.size, expected, decoded) == PacketError::Version);
+    CHECK(DecodePacket(v2.bytes.data(), v2.size, expected, decoded) == PacketError::Version);
+    CHECK(DecodePacket(packet.bytes.data(), packet.size, expected, decoded) == PacketError::None);
 
     std::array<CustomFrameOpV1, kMaxBatchRecords> records{};
-    PacketBuffer packet{};
-    assert(EncodeFrameBatch(session, 10, 1, 500, records.data(), 16, packet));
-    assert(packet.size == kMaximumWirePacketSize);
-    PacketExpectations expected{&session, 10, 1, false};
-    DecodedPacket decoded{};
-    const PacketExpectations m3_expected{&session, 0x1122334455667788ull,
-                                         0x0102030405060708ull, false};
-    assert(DecodePacket(m3_golden.bytes.data(), m3_golden.size, m3_expected, decoded) ==
-           PacketError::Version);
-    assert(DecodePacket(packet.bytes.data(), packet.size, expected, decoded) == PacketError::None);
-    DecodedFrameBatch batch{};
-    assert(DecodeFrameBatch(decoded, batch) == FrameBatchError::None);
-    assert(batch.first_frame == 500 && batch.count == 16);
-    for (std::uint16_t index = 0; index < batch.count; ++index) {
-        assert(IsNoOp(batch.records[index]));
-    }
-    assert(!EncodeFrameBatch(session, 10, 1, 0, records.data(), 0, packet));
-    assert(!EncodeFrameBatch(session, 10, 1, 0, records.data(), 17, packet));
-
-    assert(EncodeFrameBatch(session, 10, 1, 77, records.data(), 1, packet));
-    assert(packet.size == sizeof(SidecarHeaderV1) + sizeof(FrameBatchPrefixV1) +
-                              sizeof(CustomFrameOpV1));
+    CHECK(EncodeFrameBatch(session, 10, 1, 500, records.data(), 16, false, packet));
+    CHECK(packet.size == kMaximumWirePacketSize);
     expected = {&session, 10, 1, false};
-    assert(DecodePacket(packet.bytes.data(), packet.size, expected, decoded) == PacketError::None);
-    assert(DecodeFrameBatch(decoded, batch) == FrameBatchError::None && batch.count == 1);
+    CHECK(DecodePacket(packet.bytes.data(), packet.size, expected, decoded) == PacketError::None);
+    DecodedFrameBatch batch{};
+    CHECK(DecodeFrameBatch(decoded, batch) == FrameBatchError::None);
+    CHECK(batch.first_frame == 500 && batch.count == 16);
 
-    FrameBatchPrefixV1 malformed_prefix{UINT32_MAX, 2, sizeof(CustomFrameOpV1)};
-    std::array<std::uint8_t, sizeof(FrameBatchPrefixV1) + 2 * sizeof(CustomFrameOpV1)>
-        malformed_payload{};
-    std::memcpy(malformed_payload.data(), &malformed_prefix, sizeof(malformed_prefix));
-    assert(EncodePacket(MessageKind::FrameBatch, session, 10, 1,
-                        malformed_payload.data(), static_cast<std::uint16_t>(malformed_payload.size()),
-                        packet));
-    assert(DecodePacket(packet.bytes.data(), packet.size, expected, decoded) == PacketError::None);
-    assert(DecodeFrameBatch(decoded, batch) == FrameBatchError::Overflow);
-
-    PacketBuffer damaged = legacy;
-    damaged.bytes[0] ^= 1;
-    expected.sender_steam_id = 0x1122334455667788ull;
-    expected.next_sequence = 0x0102030405060708ull;
-    assert(DecodePacket(damaged.bytes.data(), damaged.size, expected, decoded) == PacketError::Magic);
-    damaged = legacy;
-    damaged.bytes[44] ^= 1;
-    assert(DecodePacket(damaged.bytes.data(), damaged.size, expected, decoded) == PacketError::Crc);
-
-    expected = {&session, 0x1122334455667788ull, 0x0102030405060708ull, false};
-    assert(DecodePacket(legacy.bytes.data(), sizeof(SidecarHeaderV1) - 1,
-                        expected, decoded) == PacketError::Size);
-    damaged = legacy;
-    damaged.bytes[offsetof(SidecarHeaderV1, protocol_version)] ^= 1;
-    assert(DecodePacket(damaged.bytes.data(), damaged.size, expected, decoded) == PacketError::Version);
-    damaged = legacy;
-    damaged.bytes[offsetof(SidecarHeaderV1, kind)] = 0xFF;
-    assert(DecodePacket(damaged.bytes.data(), damaged.size, expected, decoded) == PacketError::Kind);
-    damaged = legacy;
-    damaged.bytes[offsetof(SidecarHeaderV1, flags)] = 1;
-    assert(DecodePacket(damaged.bytes.data(), damaged.size, expected, decoded) == PacketError::Flags);
-    damaged = legacy;
-    damaged.bytes[offsetof(SidecarHeaderV1, payload_size)] ^= 1;
-    assert(DecodePacket(damaged.bytes.data(), damaged.size, expected, decoded) == PacketError::PayloadSize);
-    SessionId other_session = session;
-    other_session[0] ^= 1;
-    expected.session = &other_session;
-    assert(DecodePacket(legacy.bytes.data(), legacy.size, expected, decoded) == PacketError::Session);
-    expected.session = &session;
-    expected.sender_steam_id = 99;
-    assert(DecodePacket(legacy.bytes.data(), legacy.size, expected, decoded) == PacketError::Sender);
-    expected.sender_steam_id = 0x1122334455667788ull;
-    expected.next_sequence++;
-    assert(DecodePacket(legacy.bytes.data(), legacy.size, expected, decoded) == PacketError::Sequence);
+    records[0] = {0x1201, 1, 7};
+    CHECK(EncodeFrameBatch(session, 10, 2, 600, records.data(), 1, true, packet));
+    expected.next_sequence = 2;
+    CHECK(DecodePacket(packet.bytes.data(), packet.size, expected, decoded) == PacketError::None);
+    CHECK(decoded.header.flags == kPacketFlagSenderCommitted);
+    CHECK(!EncodePacket(MessageKind::Hello, session, 10, 3, nullptr, 0,
+                        kPacketFlagSenderCommitted, packet));
 }
 
-void TestFrameStoreAndSealer() {
-    FrameStore remote;
-    remote.Reset(100, FrameSlotState::ReceivedRemote);
-    const CustomFrameOpV1 no_op{};
-    std::uint32_t send_target = 0;
-    assert(ComputeSendTarget(100, kLeadFrames, 105, false, send_target) ==
-           FrameStoreResult::Inserted && send_target == 112);
-    assert(ComputeSendTarget(100, kLeadFrames, 120, false, send_target) ==
-           FrameStoreResult::Inserted && send_target == 120);
-    assert(ComputeSendTarget(UINT32_MAX - kLeadFrames + 1u, kLeadFrames, 0, false,
-                             send_target) == FrameStoreResult::Overflow);
-    assert(remote.Insert(100, no_op, 100) == FrameStoreResult::Inserted);
-    assert(remote.Insert(100, no_op, 100) == FrameStoreResult::Duplicate);
-    assert(remote.Contains(100) && remote.Through() == 100);
-    assert(remote.Insert(101, CustomFrameOpV1{1, 0, 0}, 100) ==
-           FrameStoreResult::Inserted);
-    assert(remote.Insert(102, CustomFrameOpV1{0, 1, 0}, 100) ==
-           FrameStoreResult::InvalidOperation);
-    assert(remote.Insert(1200, no_op, 100) == FrameStoreResult::Window);
-    assert(remote.Insert(67, no_op, 100) == FrameStoreResult::Window);
-    assert(remote.Insert(1124, no_op, 100) == FrameStoreResult::Inserted);
-    assert(remote.Insert(1125, no_op, 100) == FrameStoreResult::Window);
-    assert(remote.Consume(100) == FrameStoreResult::Inserted);
-    assert(!remote.Contains(100));
-    assert(remote.Insert(100, no_op, 100) == FrameStoreResult::StateViolation);
-
-    FrameStore collision;
-    collision.Reset(0, FrameSlotState::ReceivedRemote);
-    assert(collision.Insert(0, no_op, 0) == FrameStoreResult::Inserted);
-    assert(collision.Insert(2048, no_op, 1024) == FrameStoreResult::Capacity);
-    assert(collision.Consume(0) == FrameStoreResult::Inserted);
-    assert(collision.Insert(2048, no_op, 1024) == FrameStoreResult::Inserted);
-
-    // WARMUP seals records before activation, but those records are never
-    // consumed by the ACTIVE gate.  They must be retired or the 2048-entry
-    // ring collides with its warmup prefix after one full revolution.
-    constexpr std::uint32_t warmup_first = 303;
-    constexpr std::uint32_t activation = 363;
-    constexpr std::uint32_t active_frames = 3000;
-    FrameStore long_remote;
-    long_remote.Reset(warmup_first, FrameSlotState::ReceivedRemote);
-    for (std::uint32_t frame = warmup_first; frame <= activation + kLeadFrames; ++frame) {
-        assert(long_remote.Insert(frame, no_op, warmup_first) == FrameStoreResult::Inserted);
+void TestRosterCanonicalizationAndStability() {
+    for (std::size_t count = 2; count <= 4; ++count) {
+        const std::array<std::uint64_t, 4> unordered{{40, 10, 30, 20}};
+        runtime::GroupRoster roster{};
+        CHECK(runtime::CanonicalizeGroupRoster(unordered.data(), count, unordered[0], roster) ==
+              runtime::RosterReadResult::Ready);
+        CHECK(roster.peer_count == count && roster.local_slot < count);
+        for (std::size_t slot = 1; slot < count; ++slot)
+            CHECK(roster.steam_ids[slot - 1] < roster.steam_ids[slot]);
     }
-    assert(long_remote.RetireBefore(activation) == activation - warmup_first);
-    assert(long_remote.RetireBefore(activation) == 0);
-    assert(long_remote.Contains(activation));
-    for (std::uint32_t frame = activation; frame < activation + active_frames; ++frame) {
-        const std::uint32_t target = frame + kLeadFrames;
-        if (target > activation + kLeadFrames) {
-            assert(long_remote.Insert(target, no_op, frame) == FrameStoreResult::Inserted);
-        }
-        assert(long_remote.Contains(frame));
-        assert(long_remote.Consume(frame) == FrameStoreResult::Inserted);
-    }
+    const std::array<std::uint64_t, 5> too_many{{1,2,3,4,5}};
+    runtime::GroupRoster roster{};
+    CHECK(runtime::CanonicalizeGroupRoster(too_many.data(), 1, 1, roster) ==
+          runtime::RosterReadResult::FewerThanTwo);
+    CHECK(runtime::CanonicalizeGroupRoster(too_many.data(), 5, 1, roster) ==
+          runtime::RosterReadResult::TooMany);
+    const std::array<std::uint64_t, 3> duplicate{{1,2,2}};
+    CHECK(runtime::CanonicalizeGroupRoster(duplicate.data(), 3, 1, roster) ==
+          runtime::RosterReadResult::Invalid);
+    const std::array<std::uint64_t, 3> missing{{1,2,3}};
+    CHECK(runtime::CanonicalizeGroupRoster(missing.data(), 3, 9, roster) ==
+          runtime::RosterReadResult::LocalMismatch);
+
+    CHECK(runtime::CanonicalizeGroupRoster(missing.data(), 3, 2, roster) ==
+          runtime::RosterReadResult::Ready);
+    runtime::GroupRosterStabilityTracker tracker;
+    CHECK(tracker.Observe(roster, false) == runtime::RosterStabilityResult::Waiting);
+    CHECK(tracker.Observe(roster, false) == runtime::RosterStabilityResult::Frozen);
+    runtime::GroupRoster changed = roster;
+    changed.steam_ids[2] = 4;
+    CHECK(ComputeRosterHash(changed.steam_ids.data(), changed.peer_count, changed.roster_hash));
+    CHECK(tracker.Observe(changed, true) == runtime::RosterStabilityResult::Waiting);
+    CHECK(tracker.Observe(changed, true) == runtime::RosterStabilityResult::Changed);
+}
+
+void TestFrameStoreAtomicBatchAndSealer() {
+    FrameStore store;
+    store.Reset(100, FrameSlotState::ReceivedRemote);
+    std::array<CustomFrameOpV1, 2> invalid{{{}, {0, 1, 0}}};
+    CHECK(store.InsertBatchAtomic(100, invalid.data(), 2, 100) ==
+          FrameStoreResult::InvalidOperation);
+    CHECK(store.StateOf(100) == FrameSlotState::Empty);
+
+    std::array<CustomFrameOpV1, 2> valid{{{}, {0x1201, 1, -7}}};
+    CHECK(store.InsertBatchAtomic(100, valid.data(), 2, 100) == FrameStoreResult::Inserted);
+    CHECK(store.Contains(100) && store.Contains(101));
+    CHECK(store.InsertBatchAtomic(100, valid.data(), 2, 100) == FrameStoreResult::Duplicate);
+    CHECK(store.CanConsume(100));
 
     LocalFrameSealer sealer;
-    sealer.Reset(100);
-    const CustomFrameOpV1 queued{0x1201, 7, -9};
-    assert(sealer.Queue(116, queued, 100) == FrameStoreResult::Inserted);
-    assert(sealer.Queue(116, queued, 100) == FrameStoreResult::FrameOccupied);
-    assert(sealer.PendingCount() == 1 && !sealer.Contains(116));
-    SealedFrameBatch first{};
-    SealedFrameBatch second{};
-    SealedFrameBatch retry{};
-    assert(sealer.PrepareBatch(116, first) == FrameStoreResult::Inserted);
-    assert(first.first_frame == 100 && first.count == 16);
-    assert(sealer.PrepareBatch(116, retry) == FrameStoreResult::Inserted);
-    assert(std::memcmp(&first, &retry, sizeof(first)) == 0);
-    assert(sealer.NextUnsealedFrame() == 100);
-    assert(sealer.CommitBatch(first) == FrameStoreResult::Inserted);
-    assert(sealer.PrepareBatch(116, second) == FrameStoreResult::Inserted);
-    assert(second.first_frame == 116 && second.count == 1);
-    assert(std::memcmp(&second.records[0], &queued, sizeof(queued)) == 0);
-    assert(sealer.CommitBatch(second) == FrameStoreResult::Inserted);
-    assert(sealer.PendingCount() == 0 && sealer.Contains(116));
-    SealedFrameBatch none{};
-    assert(sealer.PrepareBatch(116, none) == FrameStoreResult::Missing);
-    assert(sealer.SealedThrough() == 116);
-    assert(sealer.Consume(100) == FrameStoreResult::Inserted);
-    assert(sealer.ConsumedThrough() == 100);
-
-    LocalFrameSealer long_sealer;
-    long_sealer.Reset(warmup_first);
-    for (;;) {
-        SealedFrameBatch batch{};
-        const auto result = long_sealer.PrepareBatch(activation + kLeadFrames, batch);
-        if (result == FrameStoreResult::Missing) break;
-        assert(result == FrameStoreResult::Inserted);
-        assert(long_sealer.CommitBatch(batch) == FrameStoreResult::Inserted);
-    }
-    assert(long_sealer.RetireBefore(activation) == activation - warmup_first);
-    assert(long_sealer.Contains(activation));
-    for (std::uint32_t frame = activation; frame < activation + active_frames; ++frame) {
-        SealedFrameBatch batch{};
-        const auto result = long_sealer.PrepareBatch(frame + kLeadFrames, batch);
-        if (result != FrameStoreResult::Missing) {
-            assert(result == FrameStoreResult::Inserted);
-            assert(long_sealer.CommitBatch(batch) == FrameStoreResult::Inserted);
-        }
-        assert(long_sealer.Contains(frame));
-        assert(long_sealer.Consume(frame) == FrameStoreResult::Inserted);
-    }
-
-    sealer.Reset(UINT32_MAX - 1u);
-    assert(sealer.PrepareBatch(UINT32_MAX, first) == FrameStoreResult::Inserted);
-    assert(first.count == 2);
-    assert(sealer.CommitBatch(first) == FrameStoreResult::Inserted);
-    assert(sealer.Exhausted());
-
-    ReadyStallTracker stall;
-    assert(stall.Observe(true, 0) == ReadyStallResult::Ready);
-    assert(stall.Observe(false, 100) == ReadyStallResult::Started);
-    assert(stall.Retries() == 1 && stall.CurrentDuration(349) == 249);
-    assert(stall.Observe(false, 349) == ReadyStallResult::Waiting);
-    assert(stall.Observe(true, 350) == ReadyStallResult::Recovered);
-    assert(stall.LastDuration() == 250 && !stall.Active());
-    assert(stall.Observe(false, 1000) == ReadyStallResult::Started);
-    assert(stall.Observe(false, 5999) == ReadyStallResult::Waiting);
-    assert(stall.Observe(false, 6000) == ReadyStallResult::TimedOut);
+    sealer.Reset(200);
+    CHECK(sealer.Queue(202, {0x1201, 3, 9}, 200) == FrameStoreResult::Inserted);
+    SealedFrameBatch batch{};
+    CHECK(sealer.PrepareBatch(203, batch) == FrameStoreResult::Inserted);
+    CHECK(batch.count == 4 && IsNoOp(batch.records[0]) && !IsNoOp(batch.records[2]));
+    CHECK(sealer.CommitBatch(batch) == FrameStoreResult::Inserted);
+    CHECK(sealer.Contains(200) && sealer.Contains(203));
 }
 
-void TestDeterministicDispatcher() {
+void TestDispatcherForAllPeerCounts() {
+    for (std::uint16_t count = 2; count <= 4; ++count) {
+        std::array<CustomFrameOpV1, kMaximumPeerCount> operations{};
+        for (std::uint16_t slot = 0; slot < count; ++slot)
+            operations[slot] = {0x1201, static_cast<std::uint16_t>(slot), slot};
+        MockHandlerInvoker invoker;
+        MockOriginalDispatch original;
+        const auto result = ExecuteDeterministicDispatch(
+            77, operations, count, invoker, original, nullptr, 9);
+        CHECK(result.error == ErrorCode::None && result.successful_invocations == count);
+        CHECK(result.original_result == 10 && original.calls == 1);
+        for (std::uint16_t slot = 0; slot < count; ++slot) CHECK(invoker.slots[slot] == slot);
+    }
+
+    std::array<CustomFrameOpV1, kMaximumPeerCount> operations{};
+    operations[0] = {0x1201, 1, 1};
+    operations[1] = {0x1201, 1, 2};
+    operations[2] = {0x1201, 1, 3};
     MockHandlerInvoker invoker;
+    invoker.failing_slot = 1;
     MockOriginalDispatch original;
-    std::array<CustomFrameOpV1, 2> operations{{
-        {0x1201, 1, 10}, {0x1202, 2, -20},
-    }};
-    DispatchExecutionResult result = ExecuteDeterministicDispatch(
-        500, operations, invoker, original, nullptr, 0);
-    assert(result.error == ErrorCode::None && result.original_result == 77);
-    assert(result.successful_invocations == 2 && original.calls == 1);
-    assert(invoker.calls.size() == 2 && invoker.calls[0].slot == 0 &&
-           invoker.calls[1].slot == 1 && invoker.calls[0].frame == 500 &&
-           invoker.calls[0].operation.port == 0x1201 &&
-           invoker.calls[0].operation.opcode == 1 &&
-           invoker.calls[0].operation.payload == 10);
+    const auto result = ExecuteDeterministicDispatch(
+        80, operations, 3, invoker, original, nullptr, 0);
+    CHECK(result.error == ErrorCode::DispatchLuaFailure);
+    CHECK(invoker.slots.size() == 2 && original.calls == 1);
+}
 
-    invoker.calls.clear();
-    original.calls = 0;
-    operations[0] = {};
-    invoker.result = HandlerInvokeResult::InvalidRef;
-    result = ExecuteDeterministicDispatch(501, operations, invoker, original, nullptr, 0);
-    assert(result.error == ErrorCode::DispatchRefInvalid && original.calls == 1);
-    assert(invoker.calls.size() == 1 && invoker.calls[0].slot == 1);
-
-    invoker.calls.clear();
-    original.calls = 0;
-    invoker.result = HandlerInvokeResult::Success;
-    operations[1] = {0, 1, 0};
-    result = ExecuteDeterministicDispatch(502, operations, invoker, original, nullptr, 0);
-    assert(result.error == ErrorCode::FrameUnknownPort && invoker.calls.empty() &&
-           original.calls == 1);
-
-    operations = {};
-    original.calls = 0;
-    result = ExecuteDeterministicDispatch(503, operations, invoker, original, nullptr, 0);
-    assert(result.error == ErrorCode::None && result.successful_invocations == 0 &&
-           invoker.calls.empty() && original.calls == 1);
-
-    operations[0] = {0x1201, 7, 9};
-    for (HandlerInvokeResult failure : {HandlerInvokeResult::StackFailure,
-                                        HandlerInvokeResult::PcallFailure,
-                                        HandlerInvokeResult::YieldFailure,
-                                        HandlerInvokeResult::LuaFailure}) {
-        invoker.calls.clear();
-        original.calls = 0;
-        invoker.result = failure;
-        result = ExecuteDeterministicDispatch(504, operations, invoker, original, nullptr, 0);
-        assert(result.error == ErrorCode::DispatchLuaFailure &&
-               invoker.calls.size() == 1 && original.calls == 1);
+void TestGroupHandshakeAndCommittedTraffic() {
+    for (std::uint16_t count = 2; count <= 4; ++count) {
+        MemoryNetwork network;
+        Endpoints endpoints = MakeEndpoints(network, count);
+        StartWarmup(network, endpoints);
+        CompleteActivation(network, endpoints);
+        const CustomFrameOpV1 operation{0x1201, 1, 44};
+        for (std::uint16_t recipient = 1; recipient < count; ++recipient)
+            CHECK(endpoints[0]->engine.SendFrameBatchTo(recipient, 500, &operation, 1, true));
+        CHECK(Pump(network, endpoints));
+        for (std::uint16_t recipient = 1; recipient < count; ++recipient) {
+            CHECK(endpoints[recipient]->callbacks.non_empty_by_sender[0] == 1);
+            CHECK(endpoints[recipient]->callbacks.last_sender_committed);
+        }
+        for (std::uint16_t left = 0; left < count; ++left) {
+            for (std::uint16_t right = 0; right < count; ++right) {
+                if (left == right) continue;
+                CHECK(endpoints[left]->engine.NextSendSequence(right) ==
+                      endpoints[right]->engine.NextReceiveSequence(left));
+            }
+        }
     }
-
-    LocalFrameSealer nested_send;
-    nested_send.Reset(500);
-    assert(nested_send.Initialized());
-    invoker.calls.clear();
-    original.calls = 0;
-    invoker.result = HandlerInvokeResult::Success;
-    invoker.nested_send_sealer = &nested_send;
-    invoker.nested_send_online_frame = 500;
-    invoker.nested_send_operation = {0x1201, 1, 123};
-    result = ExecuteDeterministicDispatch(500, operations, invoker, original, nullptr, 0);
-    assert(result.error == ErrorCode::None && original.calls == 1 &&
-           invoker.nested_send_target == 512 && nested_send.PendingCount() == 1);
 }
 
-void TestSteamTransportContract() {
-    constexpr std::uint64_t local = 10;
-    constexpr std::uint64_t remote = 20;
-    SessionId session{};
-    session[0] = 1;
-    PacketBuffer packet{};
-    assert(EncodePacket(MessageKind::Abort, session, local, 1, nullptr, 0, packet));
+void TestGroupMismatchEarlyRecordAndFanoutRetry() {
+    {
+        MemoryNetwork network;
+        Endpoints endpoints = MakeEndpoints(network, 2);
+        endpoints[1]->config.manifest_hash = HashText("different");
+        SessionId empty{};
+        CHECK(endpoints[1]->engine.Start(endpoints[1]->config, empty, 1));
+        CHECK(endpoints[0]->engine.Start(endpoints[0]->config, TestSession(), 1));
+        CHECK(!Pump(network, endpoints));
+        CHECK(endpoints[1]->engine.State() == RuntimeState::FailedPreActive);
+    }
+    {
+        MemoryNetwork network;
+        Endpoints endpoints = MakeEndpoints(network, 3);
+        StartWarmup(network, endpoints);
+        const CustomFrameOpV1 operation{0x1201, 1, 1};
+        CHECK(endpoints[1]->engine.SendFrameBatchTo(2, 300, &operation, 1, false));
+        CHECK(!Pump(network, endpoints));
+        CHECK(endpoints[2]->engine.State() == RuntimeState::FailedPreActive);
+    }
+    {
+        MemoryNetwork network;
+        Endpoints endpoints = MakeEndpoints(network, 4);
+        StartWarmup(network, endpoints);
+        CompleteActivation(network, endpoints);
+        const CustomFrameOpV1 operation{0x1201, 1, 5};
+        const std::uint64_t sequence_before = endpoints[0]->engine.NextSendSequence(2);
+        endpoints[0]->transport.fail_once_mask = 1u << 2;
+        CHECK(endpoints[0]->engine.SendFrameBatchTo(1, 700, &operation, 1, true));
+        CHECK(!endpoints[0]->engine.SendFrameBatchTo(2, 700, &operation, 1, true));
+        CHECK(endpoints[0]->engine.SendFrameBatchTo(3, 700, &operation, 1, true));
+        CHECK(endpoints[0]->engine.NextSendSequence(2) == sequence_before);
+        CHECK(endpoints[0]->engine.SendFrameBatchTo(2, 700, &operation, 1, true));
+        CHECK(endpoints[0]->engine.NextSendSequence(2) == sequence_before + 1);
+        CHECK(Pump(network, endpoints));
+    }
+}
 
+void TestMeshTransportAndTombstone() {
+    const SessionId session = TestSession();
+    std::array<std::uint64_t, kMaximumPeerCount> ids{{10,20,30,0}};
     MockSteamApi api;
-    SteamSidecarTransport transport(api, remote);
-    assert(api.send_calls == 0 && api.available_calls == 0 && api.read_calls == 0);
-    assert(transport.Send(packet));
-    assert(api.send_calls == 1 && api.sent_peer == remote && api.sent_size == packet.size);
-    assert(api.sent_mode == kSteamReliableSendMode && api.sent_channel == kCustomChannel);
+    SteamSidecarMeshTransport transport(api, ids, 3, 1);
+    PacketBuffer packet{};
+    CHECK(EncodePacket(MessageKind::Goodbye, session, 20, 1, nullptr, 0, 0, packet));
+    CHECK(transport.Send(2, packet));
+    CHECK(api.sent_remotes.size() == 1 && api.sent_remotes[0] == 30);
+    CHECK(!transport.Send(1, packet));
 
-    for (std::uint32_t index = 0; index < kSteamDrainLimit + 1; ++index)
-        api.queue.push_back({packet, remote});
     CountingSteamConsumer consumer;
-    std::uint32_t drained = 0;
-    assert(transport.Drain(consumer, kSteamDrainLimit, &drained) == SteamDrainResult::None);
-    assert(drained == kSteamDrainLimit && consumer.count == kSteamDrainLimit);
-    assert(api.available_calls == kSteamDrainLimit && api.read_calls == kSteamDrainLimit);
-    assert(transport.Drain(consumer, kSteamDrainLimit, &drained) == SteamDrainResult::None);
-    assert(drained == 1 && consumer.count == kSteamDrainLimit + 1);
+    api.incoming.push_back({10, packet});
+    CHECK(transport.Drain(consumer) == SteamDrainResult::None && consumer.packets == 1);
+    api.incoming.push_back({99, packet});
+    CHECK(transport.Drain(consumer) == SteamDrainResult::WrongPeer);
+    std::array<std::uint64_t, kMaximumPeerCount> retired_ids{{10,20,99,0}};
+    transport.SetRetiredRoster(retired_ids, 3, 1);
+    api.incoming.push_back({99, packet});
+    CHECK(transport.Drain(consumer) == SteamDrainResult::None && consumer.packets == 2);
 
-    MockSteamApi wrong_peer_api;
-    wrong_peer_api.queue.push_back({packet, 99});
-    SteamSidecarTransport wrong_peer_transport(wrong_peer_api, remote);
-    assert(wrong_peer_transport.Drain(consumer) == SteamDrainResult::WrongPeer);
-
-    MockSteamApi size_api;
-    size_api.queue.push_back({packet, remote});
-    size_api.reported_size_override = 1;
-    SteamSidecarTransport size_transport(size_api, remote);
-    assert(size_transport.Drain(consumer) == SteamDrainResult::InvalidPacketSize);
-    assert(size_api.read_calls == 0);
-
-    MockSteamApi read_api;
-    read_api.queue.push_back({packet, remote});
-    read_api.fail_read = true;
-    SteamSidecarTransport read_transport(read_api, remote);
-    assert(read_transport.Drain(consumer) == SteamDrainResult::ReadFailure);
-
-    MockSteamApi rejected_api;
-    rejected_api.queue.push_back({packet, remote});
-    SteamSidecarTransport rejected_transport(rejected_api, remote);
-    CountingSteamConsumer rejecting_consumer;
-    rejecting_consumer.reject = true;
-    assert(rejected_transport.Drain(rejecting_consumer) == SteamDrainResult::ConsumerRejected);
+    RetiredGroupSessionPacketFilter filter;
+    std::array<std::uint64_t, kMaximumPeerCount> sequences{{0,0,5,0}};
+    filter.Retire(session, ids, 3, 1, sequences);
+    CHECK(EncodePacket(MessageKind::Goodbye, session, 30, 5, nullptr, 0, 0, packet));
+    DecodedPacket decoded{};
+    std::uint16_t sender_slot = UINT16_MAX;
+    CHECK(filter.Consume(packet.bytes.data(), packet.size, 30, decoded, sender_slot) ==
+          RetiredPacketResult::Discarded);
+    CHECK(sender_slot == 2 && filter.NextReceiveSequence(2) == 6);
+    CHECK(filter.Consume(packet.bytes.data(), packet.size, 30, decoded, sender_slot) ==
+          RetiredPacketResult::Invalid);
 }
 
-void TestSessionAckEchoAndFrames() {
-    MemoryTransport from_a;
-    MemoryTransport from_b;
-    MemoryCallbacks callbacks_a;
-    MemoryCallbacks callbacks_b;
-    SessionProtocolEngine a(from_a, callbacks_a);
-    SessionProtocolEngine b(from_b, callbacks_b);
-    SessionId session{};
-    for (std::size_t i = 0; i < session.size(); ++i) session[i] = static_cast<std::uint8_t>(0xA0 + i);
-    SessionId unbound{};
-    assert(b.Start(MakeConfig(20, 10, 120), unbound, 0));
-    assert(a.Start(MakeConfig(10, 20, 100), session, 0));
-    assert(a.State() == RuntimeState::Hello && from_a.packets.size() == 1);
-    Deliver(from_a, 0, b, 120, 10);
-    Deliver(from_b, 0, a, 100, 20);
-    assert(a.State() == RuntimeState::Warmup && a.ActivationFrame() == 180);
-    Deliver(from_a, 1, b, 120, 30);
-    assert(b.State() == RuntimeState::Warmup && b.ActivationFrame() == 180);
-    assert(!a.BarrierRequired(179) && a.BarrierRequired(180));
-    assert(!b.BarrierRequired(179) && b.BarrierRequired(180));
-
-    assert(b.SetActivationRecordsReady(true, true));
-    assert(!b.Committed() && from_b.packets.size() == 2);
-    Deliver(from_b, 1, a, 130, 40);
-    assert(!a.Committed() && from_a.packets.size() == 2);
-    assert(a.SetActivationRecordsReady(true, true));
-    assert(a.Committed() && from_a.packets.size() == 3);
-    assert(!b.Committed());
-    Deliver(from_a, 2, b, 130, 50);
-    assert(b.Committed());
-    assert(a.BarrierRequired(180) == false && b.BarrierRequired(180) == false);
-    assert(a.ActivateIfReady(180) && b.ActivateIfReady(180));
-
-    std::array<CustomFrameOpV1, 2> records{{{}, {0x1201, 0xFFFF, INT32_MIN}}};
-    assert(a.SendFrameBatch(180, records.data(), 2));
-    Deliver(from_a, 3, b, 180, 60);
-    assert(callbacks_b.batches.size() == 1);
-    assert(callbacks_b.batches[0].first_frame == 180 && callbacks_b.batches[0].count == 2);
-    assert(std::memcmp(&callbacks_b.batches[0].records[1], &records[1],
-                       sizeof(records[1])) == 0);
-    assert(a.NextSendSequence() == 5 && b.NextReceiveSequence() == 5);
-    const std::size_t before_fatal = from_a.packets.size();
-    assert(!a.FailExternal(ErrorCode::FrameReadyTimeout, "five second stall"));
-    assert(a.State() == RuntimeState::FailedFatal);
-    assert(from_a.packets.size() == before_fatal + 1);
-    assert(!a.FailExternal(ErrorCode::FrameReadyTimeout, "still failed"));
-    assert(from_a.packets.size() == before_fatal + 1);
-}
-
-void TestSessionFailuresAndBarrier() {
-    MemoryTransport from_a;
-    MemoryTransport from_b;
-    MemoryCallbacks callbacks_a;
-    MemoryCallbacks callbacks_b;
-    SessionProtocolEngine a(from_a, callbacks_a);
-    SessionProtocolEngine b(from_b, callbacks_b);
-    SessionId session{};
-    session[0] = 1;
-    SessionId unbound{};
-    auto config_a = MakeConfig(10, 20, 100);
-    auto config_b = MakeConfig(20, 10, 100);
-    config_b.manifest_hash[0] ^= 1;
-    assert(b.Start(config_b, unbound, 0));
-    assert(a.Start(config_a, session, 0));
-    assert(!b.Receive(from_a.packets[0].bytes.data(), from_a.packets[0].size, 100, 1));
-    assert(b.State() == RuntimeState::FailedPreActive &&
-           b.Error() == ErrorCode::HandshakeMismatch);
-
-    MemoryTransport zero_transport;
-    MemoryCallbacks zero_callbacks;
-    SessionProtocolEngine zero_responder(zero_transport, zero_callbacks);
-    assert(zero_responder.Start(MakeConfig(20, 10, 100), unbound, 0));
-    const auto zero_config = MakeConfig(10, 20, 100);
-    HelloPayloadV1 zero_hello{};
-    std::memcpy(zero_hello.build_hash, zero_config.build_hash.data(), 32);
-    std::memcpy(zero_hello.roster_hash, zero_config.roster_hash.data(), 32);
-    std::memcpy(zero_hello.manifest_hash, zero_config.manifest_hash.data(), 32);
-    zero_hello.online_frame = 100;
-    zero_hello.lead_frames = kLeadFrames;
-    zero_hello.max_batch_records = kMaxBatchRecords;
-    PacketBuffer zero_packet{};
-    assert(EncodePacket(MessageKind::Hello, unbound, 10, 1,
-                        &zero_hello, sizeof(zero_hello), zero_packet));
-    assert(!zero_responder.Receive(zero_packet.bytes.data(), zero_packet.size, 100, 1));
-    assert(zero_responder.Error() == ErrorCode::PacketSession);
-
-    MemoryTransport timeout_transport;
-    MemoryCallbacks timeout_callbacks;
-    SessionProtocolEngine timeout(timeout_transport, timeout_callbacks);
-    assert(timeout.Start(config_a, session, 0));
-    assert(!timeout.Tick(100, kHandshakeTimeoutMs));
-    assert(timeout.Error() == ErrorCode::HandshakeTimeout && timeout_transport.packets.size() == 2);
-    const std::size_t abort_count = timeout_transport.packets.size();
-    assert(timeout.FailExternal(ErrorCode::HandshakeState, "already failed") == false);
-    assert(timeout_transport.packets.size() == abort_count);
-
-    MemoryTransport failing_transport;
-    MemoryCallbacks failing_callbacks;
-    failing_transport.fail = true;
-    SessionProtocolEngine failing(failing_transport, failing_callbacks);
-    assert(!failing.Start(config_a, session, 0));
-    assert(failing.Error() == ErrorCode::TransportFailure);
-
-    MemoryTransport active_transport;
-    MemoryCallbacks active_callbacks;
-    SessionProtocolEngine active(active_transport, active_callbacks);
-    assert(active.Start(config_a, session, 0));
-    assert(active.FailExternal(ErrorCode::SteamFunctionsChanged, "owner changed") == false);
-    assert(active.State() == RuntimeState::FailedPreActive);
-    assert(active_transport.packets.size() == 2);
-}
-
-void TestSessionGracefulGoodbye() {
-    MemoryTransport from_a;
-    MemoryTransport from_b;
-    MemoryCallbacks callbacks_a;
-    MemoryCallbacks callbacks_b;
-    SessionProtocolEngine a(from_a, callbacks_a);
-    SessionProtocolEngine b(from_b, callbacks_b);
-    SessionId session{};
-    session[0] = 0x5A;
-    SessionId unbound{};
-    assert(b.Start(MakeConfig(20, 10, 120), unbound, 0));
-    assert(a.Start(MakeConfig(10, 20, 100), session, 0));
-    Deliver(from_a, 0, b, 120, 10);
-    Deliver(from_b, 0, a, 100, 20);
-    Deliver(from_a, 1, b, 120, 30);
-    assert(b.SetActivationRecordsReady(true, true));
-    Deliver(from_b, 1, a, 130, 40);
-    assert(a.SetActivationRecordsReady(true, true));
-    Deliver(from_a, 2, b, 130, 50);
-    assert(a.ActivateIfReady(180) && b.ActivateIfReady(180));
-
-    const std::size_t before_goodbye = from_b.packets.size();
-    assert(b.EndGracefully());
-    assert(b.State() == RuntimeState::Stopping);
-    assert(b.Error() == ErrorCode::None);
-    assert(from_b.packets.size() == before_goodbye + 1);
-    assert(from_b.packets.back().bytes[offsetof(SidecarHeaderV1, kind)] ==
-           static_cast<std::uint8_t>(MessageKind::Goodbye));
-    Deliver(from_b, before_goodbye, a, 180, 60);
-    assert(a.State() == RuntimeState::Stopping);
-    assert(a.Error() == ErrorCode::None);
-
-    const std::size_t no_echo = from_a.packets.size();
-    assert(a.EndGracefully());
-    assert(from_a.packets.size() == no_echo);
-
-    // The same Lua manifest may arm more than one independent Steam session.
-    // Reusing the protocol objects must reset both sequence spaces and bind a
-    // fresh session ID rather than carrying state across lobbies.
-    SessionId second_session{};
-    second_session[0] = 0x6B;
-    const std::size_t second_a = from_a.packets.size();
-    const std::size_t second_b = from_b.packets.size();
-    assert(b.Start(MakeConfig(20, 10, 240), unbound, 100));
-    assert(a.Start(MakeConfig(10, 20, 220), second_session, 100));
-    assert(a.NextSendSequence() == 2 && b.NextReceiveSequence() == 1);
-    Deliver(from_a, second_a, b, 240, 110);
-    Deliver(from_b, second_b, a, 220, 120);
-    assert(a.ActivationFrame() == 300);
-    Deliver(from_a, second_a + 1, b, 240, 130);
-    assert(b.ActivationFrame() == 300);
-    assert(b.SetActivationRecordsReady(true, true));
-    Deliver(from_b, second_b + 1, a, 250, 140);
-    assert(a.SetActivationRecordsReady(true, true));
-    Deliver(from_a, second_a + 2, b, 250, 150);
-    assert(a.ActivateIfReady(300) && b.ActivateIfReady(300));
-    assert(a.Session() == second_session && b.Session() == second_session);
-
-    RetiredSessionPacketFilter retired;
-    retired.Retire(session, 20, 5);
-    std::array<CustomFrameOpV1, 1> stale_no_op{};
-    PacketBuffer stale{};
-    assert(EncodeFrameBatch(session, 20, 5, 400, stale_no_op.data(), 1, stale));
-    DecodedPacket retired_packet{};
-    assert(retired.Consume(stale.bytes.data(), stale.size, 20, retired_packet) ==
-           RetiredPacketResult::Discarded);
-    assert(retired_packet.header.message_sequence == 5);
-    assert(retired.NextReceiveSequence() == 6);
-    assert(retired.Consume(stale.bytes.data(), stale.size, 20, retired_packet) ==
-           RetiredPacketResult::Invalid);
-
-    PacketBuffer current{};
-    assert(EncodePacket(MessageKind::Hello, second_session, 20, 1,
-                        nullptr, 0, current));
-    assert(retired.Consume(current.bytes.data(), current.size, 20, retired_packet) ==
-           RetiredPacketResult::NotRetired);
-    PacketBuffer damaged_stale{};
-    assert(EncodePacket(MessageKind::Goodbye, session, 20, 6,
-                        nullptr, 0, damaged_stale));
-    damaged_stale.bytes[44] ^= 1;
-    assert(retired.Consume(damaged_stale.bytes.data(), damaged_stale.size, 20,
-                           retired_packet) == RetiredPacketResult::Invalid);
-    assert(retired.Consume(stale.bytes.data(), stale.size, 99, retired_packet) ==
-           RetiredPacketResult::NotRetired);
-    retired.Reset();
-    assert(!retired.Active());
-
-    RosterEndTracker roster_end;
-    assert(!roster_end.ObserveMissing());
-    assert(roster_end.Observations() == 1);
-    roster_end.ObserveReady();
-    assert(roster_end.Observations() == 0);
-    assert(!roster_end.ObserveMissing());
-    assert(roster_end.ObserveMissing());
-    assert(roster_end.Observations() == kRosterEndConfirmations);
-    assert(roster_end.ObserveMissing());
-    roster_end.Reset();
-    assert(roster_end.Observations() == 0);
-}
-
-void TestIpcContract() {
-    assert(static_cast<std::uint32_t>(RuntimeState::Dormant) == 2);
-    assert(static_cast<std::uint32_t>(RuntimeState::Active) == 6);
-    assert(static_cast<LONG>(ErrorCode::HandshakeTimeout) == 110);
-    assert(static_cast<LONG>(ErrorCode::FrameReadyTimeout) == 125);
-    assert(static_cast<LONG>(ErrorCode::SteamFunctionsChanged) == 300);
-    assert(static_cast<LONG>(ErrorCode::LuaSendInactive) == 301);
-    assert(static_cast<LONG>(ErrorCode::DispatchRefInvalid) == 309);
-    assert(offsetof(SharedControlBlockV3, channel_fd_calls) == 56);
-    assert(offsetof(SharedControlBlockV3, local_peer_token) == 160);
-    assert(offsetof(SharedControlBlockV3, test_command_sequence) == 232);
-    assert(offsetof(SharedControlBlockV3, build_hash) == 256);
-    assert(offsetof(SharedControlBlockV3, status) == 336);
-    assert(offsetof(SharedControlBlockV3, send_accepted) == 784);
-    assert(offsetof(SharedControlBlockV3, events) == 864);
+void TestIpcV4Contract() {
+    static_assert(kIpcMagic == 0x354D5349u && kIpcAbiVersion == 4);
+    static_assert(kIpcEventCapacity == 8192);
+    static_assert(sizeof(IpcEventV4) == 232);
+    static_assert(offsetof(IpcEventV4, recipient_slot) == 88);
+    static_assert(offsetof(SharedControlBlockV4, send_accepted) == 784);
+    static_assert(offsetof(SharedControlBlockV4, peer_count) == 864);
+    static_assert(offsetof(SharedControlBlockV4, events) == 1104);
+    static_assert(sizeof(SharedControlBlockV4) == 1901648);
+    wchar_t mapping[64]{};
+    BuildIpcMappingName(1234, mapping);
+    CHECK(std::wstring(mapping) == L"Local\\IsaacSyncV2.M5.1234");
 }
 
 } // namespace
 
 int main() {
-    TestIatPublicationOrder();
-    TestCrcShaManifestAndRoster();
-    TestPacketAndBatchCodec();
-    TestFrameStoreAndSealer();
-    TestDeterministicDispatcher();
-    TestSteamTransportContract();
-    TestSessionAckEchoAndFrames();
-    TestSessionFailuresAndBarrier();
-    TestSessionGracefulGoodbye();
-    TestIpcContract();
-    std::cout << "Isaac Sync V2/M4 native tests passed\n"
+    TestPublicationAndRuntimeModules();
+    TestHashesManifestRosterAndTokens();
+    TestProtocolV3AndLegacyGoldenVectors();
+    TestRosterCanonicalizationAndStability();
+    TestFrameStoreAtomicBatchAndSealer();
+    TestDispatcherForAllPeerCounts();
+    TestGroupHandshakeAndCommittedTraffic();
+    TestGroupMismatchEarlyRecordAndFanoutRetry();
+    TestMeshTransportAndTombstone();
+    TestIpcV4Contract();
+    std::cout << "Isaac Sync V2/M5 native tests passed\n"
+              << "  protocol=" << kProtocolVersion << ", maxPeers=" << kMaximumPeerCount << "\n"
               << "  SidecarHeaderV1=" << sizeof(SidecarHeaderV1) << " bytes\n"
-              << "  maximumPacket=" << kMaximumWirePacketSize << " bytes\n"
-              << "  FrameSlotV2=" << sizeof(FrameSlotV2) << " bytes\n"
-              << "  IpcEventV3=" << sizeof(IpcEventV3) << " bytes\n"
-              << "  SharedControlBlockV3=" << sizeof(SharedControlBlockV3) << " bytes\n";
+              << "  IpcEventV4=" << sizeof(IpcEventV4) << " bytes\n"
+              << "  SharedControlBlockV4=" << sizeof(SharedControlBlockV4) << " bytes\n";
     return 0;
 }

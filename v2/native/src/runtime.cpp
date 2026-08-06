@@ -1,12 +1,16 @@
 #include "isaac_sync/frame_store.hpp"
 #include "isaac_sync/dispatcher.hpp"
-#include "isaac_sync/hook_publication.hpp"
 #include "isaac_sync/ipc.hpp"
+#include "isaac_sync/runtime_hooks.hpp"
 #include "isaac_sync/protocol.hpp"
+#include "isaac_sync/runtime_ipc.hpp"
+#include "isaac_sync/runtime_lua.hpp"
+#include "isaac_sync/runtime_target.hpp"
+#include "isaac_sync/runtime_steam.hpp"
+#include "isaac_sync/runtime_roster.hpp"
 #include "isaac_sync/session.hpp"
 #include "isaac_sync/steam_transport.hpp"
 
-#include <TlHelp32.h>
 #include <bcrypt.h>
 #include <intrin.h>
 
@@ -14,10 +18,6 @@
 #include <array>
 #include <atomic>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iterator>
-#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,125 +26,28 @@
 
 using namespace isaac_sync::v2;
 
-namespace
+namespace isaac_sync::v2::runtime
 {
 
-    constexpr std::uint32_t kFrameCallRva = 0x50B8E5;
-    constexpr std::uint32_t kDispatchCallRva = 0x5110AB;
-    constexpr std::uint32_t kLuaRegistrationRva = 0x466960;
-    constexpr std::uint32_t kLuaSimulationPcallReturnRva = 0x4729D1;
-    constexpr std::uint32_t kManagerPointerRva = 0x87169C;
-    constexpr std::uint32_t kSteamNetworkingContextRva = 0x85C51C;
-    constexpr std::uint32_t kSteamNetworkingContextInitRva = 0x676090;
-    constexpr std::uint32_t kNetworkBackendObjectRva = 0x879A58;
-    constexpr std::uint32_t kSteamBackendVtableRva = 0x7A2440;
-    constexpr std::uint32_t kEosBackendVtableRva = 0x7A2530;
     constexpr std::uint64_t kLuaCleanupTimeoutMs = 5000;
     constexpr std::uint32_t kSmokeVersion = 1;
     constexpr std::uint16_t kSmokePort = 0x1201;
-    constexpr char kSmokeSyncId[] = "dev.isaacsync.v2.m4-smoke";
+    constexpr char kSmokeSyncId[] = "dev.isaacsync.v2.m5-multipeer-smoke";
 
-    constexpr std::array<std::uint8_t, 5> kFrameCallBytes{{0xE8, 0x96, 0x50, 0x00, 0x00}};
-    constexpr std::array<std::uint8_t, 5> kDispatchCallBytes{{0xE8, 0x90, 0xC5, 0xFF, 0xFF}};
-    constexpr std::array<std::uint8_t, 15> kDispatchFeature{{
-        0x6A,
-        0x00,
-        0x8B,
-        0xCF,
-        0xE8,
-        0x90,
-        0xC5,
-        0xFF,
-        0xFF,
-        0x8B,
-        0x8F,
-        0xB0,
-        0x18,
-        0x00,
-        0x00,
-    }};
-    constexpr std::array<int, 25> kLuaRegistrationFeature{{
-        0x55,
-        0x8B,
-        0xEC,
-        0x6A,
-        0xFF,
-        0x68,
-        -1,
-        -1,
-        -1,
-        -1,
-        0x64,
-        0xA1,
-        -1,
-        -1,
-        -1,
-        -1,
-        0x50,
-        0x81,
-        0xEC,
-        0x44,
-        0x01,
-        0x00,
-        0x00,
-        0x53,
-        -1,
-    }};
 
     using FrameUpdateFn = std::uint32_t(__thiscall *)(void *);
     using DispatchFn = std::uint32_t(__thiscall *)(void *, std::uint32_t);
     using SteamContextInitFn = void *(__cdecl *)(void *);
-    using SteamGetHUserFn = std::int32_t(__cdecl *)();
-    using SteamFindUserInterfaceFn = void *(__cdecl *)(std::int32_t, const char *);
-    using SteamGetIdFn = std::uint64_t(__cdecl *)(void *);
     using SteamSendFn = bool(__thiscall *)(void *, std::uint64_t, const void *, std::uint32_t, int, int);
     using SteamPacketAvailableFn = bool(__thiscall *)(void *, std::uint32_t *, int);
     using SteamReceiveFn = bool(__thiscall *)(void *, void *, std::uint32_t, std::uint32_t *,
                                               std::uint64_t *, int);
-    using LuaPcallkFn = int(__cdecl *)(void *, int, int, int, std::intptr_t, void *);
-    using LuaCFunction = int(__cdecl *)(void *);
-    using LuaCheckStackFn = int(__cdecl *)(void *, int);
-    using LuaGetTopFn = int(__cdecl *)(void *);
-    using LuaSetTopFn = void(__cdecl *)(void *, int);
-    using LuaTypeFn = int(__cdecl *)(void *, int);
-    using LuaCreateTableFn = void(__cdecl *)(void *, int, int);
-    using LuaPushCClosureFn = void(__cdecl *)(void *, LuaCFunction, int);
-    using LuaRawGetFn = int(__cdecl *)(void *, int);
-    using LuaRawGetIFn = int(__cdecl *)(void *, int, std::int64_t);
-    using LuaRawSetFn = void(__cdecl *)(void *, int);
-    using LuaPushNilFn = void(__cdecl *)(void *);
-    using LuaPushBooleanFn = void(__cdecl *)(void *, int);
-    using LuaPushIntegerFn = void(__cdecl *)(void *, std::int64_t);
-    using LuaPushStringFn = const char *(__cdecl *)(void *, const char *);
-    using LuaToStringFn = const char *(__cdecl *)(void *, int, std::size_t *);
-    using LuaToIntegerFn = std::int64_t(__cdecl *)(void *, int, int *);
-    using LuaIsIntegerFn = int(__cdecl *)(void *, int);
-    using LuaPushValueFn = void(__cdecl *)(void *, int);
-    using LuaRefFn = int(__cdecl *)(void *, int);
-    using LuaUnrefFn = void(__cdecl *)(void *, int, int);
-
     constexpr int kLuaTypeString = 4;
     constexpr int kLuaTypeTable = 5;
     constexpr int kLuaTypeFunction = 6;
     constexpr int kLuaRegistryIndex = -1001000;
     constexpr std::int64_t kLuaRegistryGlobals = 2;
     constexpr std::size_t kManifestCapacity = 64;
-
-    struct CallPatch
-    {
-        std::uint8_t *call = nullptr;
-        std::int32_t original_displacement = 0;
-        std::int32_t replacement_displacement = 0;
-        bool installed = false;
-    };
-
-    struct IatPatch
-    {
-        void **slot = nullptr;
-        void *original = nullptr;
-        void *replacement = nullptr;
-        bool installed = false;
-    };
 
     struct LuaManifestEntry
     {
@@ -158,7 +61,7 @@ namespace
     HMODULE g_main_module = nullptr;
     std::uint8_t *g_main_base = nullptr;
     HANDLE g_mapping = nullptr;
-    SharedControlBlockV3 *g_shared = nullptr;
+    SharedControlBlockV4 *g_shared = nullptr;
     FrameUpdateFn g_frame_update = nullptr;
     DispatchFn g_dispatch = nullptr;
     SteamContextInitFn g_steam_context_init = nullptr;
@@ -169,9 +72,13 @@ namespace
     void **g_steam_vtable = nullptr;
     std::array<void *, 3> g_steam_functions{};
     std::uint64_t g_local_steam_id = 0;
-    std::uint64_t g_remote_steam_id = 0;
+    GroupRoster g_roster{};
+    GroupRoster g_retired_roster{};
     std::uint32_t g_local_slot = UINT32_MAX;
     void *g_session_manager = nullptr;
+    void *g_retired_session_manager = nullptr;
+    std::uint32_t g_retired_baseline_frame = 0;
+    bool g_require_new_baseline = false;
     std::uint32_t g_last_observed_frame = 0;
     Hash256 g_build_hash{};
     CallPatch g_frame_patch{};
@@ -184,26 +91,27 @@ namespace
     volatile LONG g_steam_context_state = 0;
     SRWLOCK g_steam_context_lock = SRWLOCK_INIT;
 
-    LuaPcallkFn g_lua_pcallk = nullptr;
-    LuaCheckStackFn g_lua_checkstack = nullptr;
-    LuaGetTopFn g_lua_gettop = nullptr;
-    LuaSetTopFn g_lua_settop = nullptr;
-    LuaTypeFn g_lua_type = nullptr;
-    LuaCreateTableFn g_lua_createtable = nullptr;
-    LuaPushCClosureFn g_lua_pushcclosure = nullptr;
-    LuaRawGetFn g_lua_rawget = nullptr;
-    LuaRawGetIFn g_lua_rawgeti = nullptr;
-    LuaRawSetFn g_lua_rawset = nullptr;
-    LuaPushNilFn g_lua_pushnil = nullptr;
-    LuaPushBooleanFn g_lua_pushboolean = nullptr;
-    LuaPushIntegerFn g_lua_pushinteger = nullptr;
-    LuaPushStringFn g_lua_pushstring = nullptr;
-    LuaToStringFn g_lua_tolstring = nullptr;
-    LuaToIntegerFn g_lua_tointegerx = nullptr;
-    LuaIsIntegerFn g_lua_isinteger = nullptr;
-    LuaPushValueFn g_lua_pushvalue = nullptr;
-    LuaRefFn g_lua_ref = nullptr;
-    LuaUnrefFn g_lua_unref = nullptr;
+    LuaAdapter g_lua_adapter{};
+    auto &g_lua_pcallk = g_lua_adapter.pcallk;
+    auto &g_lua_checkstack = g_lua_adapter.checkstack;
+    auto &g_lua_gettop = g_lua_adapter.gettop;
+    auto &g_lua_settop = g_lua_adapter.settop;
+    auto &g_lua_type = g_lua_adapter.type;
+    auto &g_lua_createtable = g_lua_adapter.createtable;
+    auto &g_lua_pushcclosure = g_lua_adapter.pushcclosure;
+    auto &g_lua_rawget = g_lua_adapter.rawget;
+    auto &g_lua_rawgeti = g_lua_adapter.rawgeti;
+    auto &g_lua_rawset = g_lua_adapter.rawset;
+    auto &g_lua_pushnil = g_lua_adapter.pushnil;
+    auto &g_lua_pushboolean = g_lua_adapter.pushboolean;
+    auto &g_lua_pushinteger = g_lua_adapter.pushinteger;
+    auto &g_lua_pushstring = g_lua_adapter.pushstring;
+    auto &g_lua_tolstring = g_lua_adapter.tolstring;
+    auto &g_lua_tointegerx = g_lua_adapter.tointegerx;
+    auto &g_lua_isinteger = g_lua_adapter.isinteger;
+    auto &g_lua_pushvalue = g_lua_adapter.pushvalue;
+    auto &g_lua_ref = g_lua_adapter.ref;
+    auto &g_lua_unref = g_lua_adapter.unref;
     void *g_lua_state = nullptr;
     std::array<LuaManifestEntry, kManifestCapacity> g_manifest{};
     std::uint32_t g_manifest_count = 0;
@@ -215,20 +123,37 @@ namespace
     volatile LONG g_manifest_reset_pending = 0;
 
     LocalFrameSealer g_local_sealer{};
-    FrameStore g_remote_store{};
+    std::array<FrameStore, kMaximumPeerCount> g_remote_stores{};
     bool g_frame_stores_initialized = false;
     bool g_warmup_prefix_retired = false;
     RosterEndTracker g_roster_end_tracker{};
-    RetiredSessionPacketFilter g_retired_session_filter{};
+    GroupRosterStabilityTracker g_roster_stability{};
+    RetiredGroupSessionPacketFilter g_retired_session_filter{};
     ReadyStallTracker g_stall_tracker{};
     std::uint64_t g_test_delay_until_ms = 0;
+
+    struct PreparedFanoutBatch
+    {
+        SealedFrameBatch batch{};
+        std::uint32_t recipient_mask = 0;
+        std::uint32_t sent_mask = 0;
+        std::uint64_t first_attempt_ms = 0;
+        bool sender_committed = false;
+        bool active = false;
+
+        void Reset() { *this = {}; }
+    };
+    PreparedFanoutBatch g_prepared_fanout{};
+    bool g_roster_event_published = false;
+    std::uint32_t g_last_published_ready_mask = 0;
+    bool g_commit_event_published = false;
 
     class RuntimeSteamApi;
     class RuntimeCallbacks;
     std::unique_ptr<RuntimeSteamApi> g_runtime_steam_api;
-    std::unique_ptr<SteamSidecarTransport> g_runtime_transport;
+    std::unique_ptr<SteamSidecarMeshTransport> g_runtime_transport;
     std::unique_ptr<RuntimeCallbacks> g_runtime_callbacks;
-    std::unique_ptr<SessionProtocolEngine> g_session;
+    std::unique_ptr<GroupSessionProtocolEngine> g_session;
 
     extern "C" std::uint32_t __fastcall FrameUpdateHook(void *self, void *unused);
     extern "C" std::uint32_t __fastcall DispatchHook(void *self, void *unused,
@@ -240,6 +165,7 @@ namespace
     int __cdecl LuaStart(void *state);
     int __cdecl LuaIsActive(void *state);
     int __cdecl LuaGetLocalSlot(void *state);
+    int __cdecl LuaGetPeerCount(void *state);
     int __cdecl LuaSend(void *state);
     bool EnsureFrameStores(std::uint32_t frame);
 
@@ -274,113 +200,6 @@ namespace
         return value;
     }
 
-    IpcEventV3 *BeginEvent(IpcEventType type)
-    {
-        if (!g_shared || InterlockedCompareExchange(&g_unloading, 0, 0) != 0)
-            return nullptr;
-        const LONG64 sequence = InterlockedIncrement64(&g_shared->write_sequence);
-        auto &event = g_shared->events[static_cast<std::size_t>((sequence - 1) % kIpcEventCapacity)];
-        const LONG64 previous = InterlockedCompareExchange64(&event.sequence, 0, 0);
-        if (previous > 0 && sequence - previous >= kIpcEventCapacity)
-        {
-            InterlockedIncrement64(&g_shared->overwritten_events);
-        }
-        InterlockedExchange64(&event.sequence, -sequence);
-        std::memset(reinterpret_cast<std::uint8_t *>(&event) + sizeof(event.sequence), 0,
-                    sizeof(event) - sizeof(event.sequence));
-        LARGE_INTEGER qpc{};
-        QueryPerformanceCounter(&qpc);
-        event.qpc = qpc.QuadPart;
-        event.type = static_cast<std::uint32_t>(type);
-        event.state = static_cast<std::uint32_t>(
-            InterlockedCompareExchange(&g_shared->runtime_state, 0, 0));
-        event.error = static_cast<std::uint32_t>(
-            InterlockedCompareExchange(&g_shared->error_code, 0, 0));
-        event.online_frame = static_cast<std::uint32_t>(
-            InterlockedCompareExchange(&g_shared->online_frame, 0, 0));
-        return &event;
-    }
-
-    void CommitEvent(IpcEventV3 *event)
-    {
-        if (!event)
-            return;
-        const LONG64 sequence = -event->sequence;
-        if (sequence <= 0)
-            return;
-        MemoryBarrier();
-        InterlockedExchange64(&event->sequence, sequence);
-    }
-
-    void PublishEvent(IpcEventType type, const char *text = nullptr,
-                      std::uint64_t value0 = 0, std::uint64_t value1 = 0,
-                      std::uint64_t message_sequence = 0, std::uint64_t session_token = 0,
-                      std::uint64_t peer_token = 0, std::uint32_t crc32 = 0,
-                      std::uint16_t kind = 0, std::uint16_t count = 0,
-                      std::uint32_t operation_frame = 0, std::uint32_t sender_slot = 0,
-                      std::uint16_t port = 0, std::uint16_t opcode = 0,
-                      std::int32_t payload = 0)
-    {
-        auto *event = BeginEvent(type);
-        if (!event)
-            return;
-        event->message_sequence = message_sequence;
-        event->session_token = session_token;
-        event->peer_token = peer_token;
-        event->value0 = value0;
-        event->value1 = value1;
-        event->crc32 = crc32;
-        event->kind = kind;
-        event->count = count;
-        event->operation_frame = operation_frame;
-        event->sender_slot = sender_slot;
-        event->port = port;
-        event->opcode = opcode;
-        event->payload = payload;
-        CopyText(event->message, sizeof(event->message), text);
-        CommitEvent(event);
-    }
-
-    void SetRuntimeState(RuntimeState state, const char *status)
-    {
-        if (!g_shared)
-            return;
-        const auto previous = static_cast<RuntimeState>(
-            InterlockedCompareExchange(&g_shared->runtime_state, 0, 0));
-        CopyText(g_shared->status, sizeof(g_shared->status), status);
-        InterlockedExchange(&g_shared->runtime_state, static_cast<LONG>(state));
-        if (previous != state)
-        {
-            PublishEvent(IpcEventType::RuntimeStateChanged, status,
-                         static_cast<std::uint32_t>(previous), static_cast<std::uint32_t>(state));
-        }
-    }
-
-    void SetCompatibility(CompatibilityState state, ErrorCode error, const char *status,
-                          const char *detail = nullptr)
-    {
-        if (!g_shared)
-            return;
-        const char *safe_status = status ? status : "";
-        const char *safe_detail = detail ? detail : "";
-        const bool changed = InterlockedCompareExchange(&g_shared->compatibility_state, 0, 0) !=
-                                 static_cast<LONG>(state) ||
-                             InterlockedCompareExchange(&g_shared->error_code, 0, 0) !=
-                                 static_cast<LONG>(error) ||
-                             std::strcmp(g_shared->status, safe_status) != 0 ||
-                             std::strcmp(g_shared->error_detail, safe_detail) != 0;
-        CopyText(g_shared->status, sizeof(g_shared->status), safe_status);
-        CopyText(g_shared->error_detail, sizeof(g_shared->error_detail), safe_detail);
-        InterlockedExchange(&g_shared->error_code, static_cast<LONG>(error));
-        InterlockedExchange(&g_shared->compatibility_state, static_cast<LONG>(state));
-        if (changed)
-        {
-            PublishEvent(state == CompatibilityState::Unsupported ? IpcEventType::Error
-                                                                  : IpcEventType::CompatibilityChanged,
-                         detail ? detail : status);
-        }
-    }
-
     void FailRuntime(ErrorCode error, const char *detail, bool fatal)
     {
         if (!g_shared)
@@ -404,519 +223,48 @@ namespace
                      static_cast<std::uint32_t>(error), fatal ? 1u : 0u);
     }
 
-    bool OpenSharedControlBlock()
-    {
-        wchar_t name[64]{};
-        BuildIpcMappingName(GetCurrentProcessId(), name);
-        g_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
-        if (!g_mapping)
-            return false;
-        g_shared = static_cast<SharedControlBlockV3 *>(MapViewOfFile(
-            g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedControlBlockV3)));
-        if (!g_shared || g_shared->magic != kIpcMagic || g_shared->abi_version != kIpcAbiVersion ||
-            g_shared->struct_size != sizeof(SharedControlBlockV3) ||
-            g_shared->process_id != GetCurrentProcessId())
-        {
-            if (g_shared)
-                UnmapViewOfFile(g_shared);
-            CloseHandle(g_mapping);
-            g_shared = nullptr;
-            g_mapping = nullptr;
-            return false;
-        }
-        return true;
-    }
-
-    void CloseSharedControlBlock()
-    {
-        if (g_shared)
-        {
-            UnmapViewOfFile(g_shared);
-            g_shared = nullptr;
-        }
-        if (g_mapping)
-        {
-            CloseHandle(g_mapping);
-            g_mapping = nullptr;
-        }
-    }
-
-    bool IsTargetImage()
-    {
-        wchar_t path[MAX_PATH]{};
-        const DWORD length = GetModuleFileNameW(nullptr, path, _countof(path));
-        if (!length || length >= _countof(path))
-            return false;
-        const wchar_t *filename = wcsrchr(path, L'\\');
-        filename = filename ? filename + 1 : path;
-        return _wcsicmp(filename, L"isaac-ng.exe") == 0;
-    }
-
-    bool MatchPattern(const std::uint8_t *address, const int *pattern, std::size_t count)
-    {
-        for (std::size_t index = 0; index < count; ++index)
-        {
-            if (pattern[index] >= 0 &&
-                address[index] != static_cast<std::uint8_t>(pattern[index]))
-                return false;
-        }
-        return true;
-    }
-
-    bool IsImageRangeValid(std::uint32_t rva, std::size_t size)
-    {
-        __try
-        {
-            const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(g_main_base);
-            if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-                return false;
-            const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS32 *>(g_main_base + dos->e_lfanew);
-            if (nt->Signature != IMAGE_NT_SIGNATURE ||
-                nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
-                return false;
-            const std::size_t image_size = nt->OptionalHeader.SizeOfImage;
-            return rva <= image_size && size <= image_size - rva;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return false;
-        }
-    }
-
-    bool ValidateCriticalSites()
-    {
-        if (!IsImageRangeValid(kFrameCallRva, kFrameCallBytes.size()) || kDispatchCallRva < 4 ||
-            !IsImageRangeValid(kDispatchCallRva - 4, kDispatchFeature.size()) ||
-            !IsImageRangeValid(kLuaRegistrationRva, kLuaRegistrationFeature.size()) ||
-            !IsImageRangeValid(kManagerPointerRva, sizeof(void *)) ||
-            !IsImageRangeValid(kSteamNetworkingContextRva, sizeof(void *)) ||
-            !IsImageRangeValid(kNetworkBackendObjectRva, sizeof(void *)))
-            return false;
-        bool descriptor_matches = false;
-        __try
-        {
-            descriptor_matches = *reinterpret_cast<void **>(g_main_base + kSteamNetworkingContextRva) ==
-                                 g_main_base + kSteamNetworkingContextInitRva;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            descriptor_matches = false;
-        }
-        return descriptor_matches &&
-               std::memcmp(g_main_base + kFrameCallRva, kFrameCallBytes.data(), kFrameCallBytes.size()) == 0 &&
-               std::memcmp(g_main_base + kDispatchCallRva - 4, kDispatchFeature.data(),
-                           kDispatchFeature.size()) == 0 &&
-               MatchPattern(g_main_base + kLuaRegistrationRva, kLuaRegistrationFeature.data(),
-                            kLuaRegistrationFeature.size());
-    }
-
-    void AppendU16(std::vector<std::uint8_t> &bytes, std::uint16_t value)
-    {
-        bytes.push_back(static_cast<std::uint8_t>(value));
-        bytes.push_back(static_cast<std::uint8_t>(value >> 8));
-    }
-
-    void AppendU32(std::vector<std::uint8_t> &bytes, std::uint32_t value)
-    {
-        for (unsigned shift = 0; shift < 32; shift += 8)
-        {
-            bytes.push_back(static_cast<std::uint8_t>(value >> shift));
-        }
-    }
-
-    bool ComputeBuildFingerprint(Hash256 &output)
-    {
-        wchar_t path[MAX_PATH]{};
-        const DWORD length = GetModuleFileNameW(nullptr, path, _countof(path));
-        if (!length || length >= _countof(path))
-            return false;
-        std::ifstream input(std::filesystem::path(path), std::ios::binary);
-        if (!input)
-            return false;
-        std::vector<std::uint8_t> image((std::istreambuf_iterator<char>(input)),
-                                        std::istreambuf_iterator<char>());
-        if (image.size() < sizeof(IMAGE_DOS_HEADER))
-            return false;
-        const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 ||
-            static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS32) > image.size())
-        {
-            return false;
-        }
-        const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS32 *>(image.data() + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE ||
-            nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
-            return false;
-        const auto *sections = IMAGE_FIRST_SECTION(nt);
-        const std::size_t section_offset =
-            reinterpret_cast<const std::uint8_t *>(sections) - image.data();
-        if (nt->FileHeader.NumberOfSections == 0 || nt->FileHeader.NumberOfSections > 96 ||
-            section_offset > image.size() ||
-            static_cast<std::size_t>(nt->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER) >
-                image.size() - section_offset)
-            return false;
-        const std::uint8_t *text = nullptr;
-        std::uint32_t text_size = 0;
-        for (unsigned index = 0; index < nt->FileHeader.NumberOfSections; ++index)
-        {
-            char name[9]{};
-            std::memcpy(name, sections[index].Name, 8);
-            if (std::strcmp(name, ".text") != 0)
-                continue;
-            const std::size_t offset = sections[index].PointerToRawData;
-            text_size = sections[index].SizeOfRawData;
-            if (offset + text_size > image.size())
-                return false;
-            text = image.data() + offset;
-            break;
-        }
-        if (!text || !text_size)
-            return false;
-        std::vector<std::uint8_t> bytes;
-        AppendU32(bytes, nt->FileHeader.TimeDateStamp);
-        AppendU32(bytes, nt->OptionalHeader.SizeOfImage);
-        bytes.insert(bytes.end(), text, text + text_size);
-        AppendU16(bytes, kProtocolVersion);
-        AppendU16(bytes, static_cast<std::uint16_t>(kIpcAbiVersion));
-        bytes.push_back(kCustomChannel);
-        AppendU16(bytes, kLeadFrames);
-        AppendU16(bytes, kMaxBatchRecords);
-        constexpr char product[] = "IsaacSyncV2-M4";
-        bytes.insert(bytes.end(), product, product + sizeof(product) - 1);
-        constexpr std::uint32_t critical_rvas[] = {
-            kFrameCallRva,
-            kDispatchCallRva,
-            kLuaRegistrationRva,
-            kManagerPointerRva,
-            kSteamNetworkingContextRva,
-            kSteamNetworkingContextInitRva,
-            kNetworkBackendObjectRva,
-            kSteamBackendVtableRva,
-        };
-        for (const auto rva : critical_rvas)
-            AppendU32(bytes, rva);
-        return Sha256(bytes.data(), bytes.size(), output);
-    }
-
-    std::vector<HANDLE> SuspendOtherThreads()
-    {
-        std::vector<HANDLE> threads;
-        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-        if (snapshot == INVALID_HANDLE_VALUE)
-            return threads;
-        THREADENTRY32 entry{sizeof(entry)};
-        if (Thread32First(snapshot, &entry))
-        {
-            do
-            {
-                if (entry.th32OwnerProcessID != GetCurrentProcessId() ||
-                    entry.th32ThreadID == GetCurrentThreadId())
-                    continue;
-                HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
-                if (!thread)
-                    continue;
-                if (SuspendThread(thread) == static_cast<DWORD>(-1))
-                {
-                    CloseHandle(thread);
-                    continue;
-                }
-                threads.push_back(thread);
-            } while (Thread32Next(snapshot, &entry));
-        }
-        CloseHandle(snapshot);
-        return threads;
-    }
-
-    void ResumeThreads(std::vector<HANDLE> &threads)
-    {
-        for (HANDLE thread : threads)
-        {
-            ResumeThread(thread);
-            CloseHandle(thread);
-        }
-        threads.clear();
-    }
-
-    void *DecodeCallTarget(std::uint8_t *call)
-    {
-        const auto displacement = *reinterpret_cast<std::int32_t *>(call + 1);
-        return call + 5 + displacement;
-    }
-
     bool InstallFramePatch()
     {
         auto *call = g_main_base + kFrameCallRva;
-        if (std::memcmp(call, kFrameCallBytes.data(), kFrameCallBytes.size()) != 0)
-            return false;
-        g_frame_update = reinterpret_cast<FrameUpdateFn>(DecodeCallTarget(call));
-        g_frame_patch.call = call;
-        g_frame_patch.original_displacement = *reinterpret_cast<std::int32_t *>(call + 1);
-        const auto next = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(call + 5));
-        const auto target = static_cast<std::int64_t>(
-            reinterpret_cast<std::uintptr_t>(&FrameUpdateHook));
-        const std::int64_t displacement = target - next;
-        if (displacement < (std::numeric_limits<std::int32_t>::min)() ||
-            displacement > (std::numeric_limits<std::int32_t>::max)())
-            return false;
-        g_frame_patch.replacement_displacement = static_cast<std::int32_t>(displacement);
-        auto threads = SuspendOtherThreads();
-        DWORD old_protection = 0;
-        const bool writable = VirtualProtect(call + 1, sizeof(std::int32_t), PAGE_EXECUTE_READWRITE,
-                                             &old_protection) != FALSE;
-        if (writable)
-        {
-            *reinterpret_cast<std::int32_t *>(call + 1) = g_frame_patch.replacement_displacement;
-            DWORD ignored = 0;
-            VirtualProtect(call + 1, sizeof(std::int32_t), old_protection, &ignored);
-            FlushInstructionCache(GetCurrentProcess(), call, 5);
-            g_frame_patch.installed = true;
-        }
-        ResumeThreads(threads);
-        return writable;
+        return InstallRelativeCallPatch(
+            call, kFrameCallBytes.data(), kFrameCallBytes.size(),
+            reinterpret_cast<void *>(&FrameUpdateHook), g_frame_patch,
+            reinterpret_cast<void *volatile *>(&g_frame_update));
     }
 
     bool InstallDispatchPatch()
     {
         auto *call = g_main_base + kDispatchCallRva;
         if (std::memcmp(g_main_base + kDispatchCallRva - 4, kDispatchFeature.data(),
-                        kDispatchFeature.size()) != 0 ||
-            std::memcmp(call, kDispatchCallBytes.data(), kDispatchCallBytes.size()) != 0)
-        {
+                        kDispatchFeature.size()) != 0)
             return false;
-        }
-        g_dispatch = reinterpret_cast<DispatchFn>(DecodeCallTarget(call));
-        g_dispatch_patch.call = call;
-        g_dispatch_patch.original_displacement = *reinterpret_cast<std::int32_t *>(call + 1);
-        const auto next = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(call + 5));
-        const auto target = static_cast<std::int64_t>(
-            reinterpret_cast<std::uintptr_t>(&DispatchHook));
-        const std::int64_t displacement = target - next;
-        if (displacement < (std::numeric_limits<std::int32_t>::min)() ||
-            displacement > (std::numeric_limits<std::int32_t>::max)())
-            return false;
-        g_dispatch_patch.replacement_displacement = static_cast<std::int32_t>(displacement);
-        auto threads = SuspendOtherThreads();
-        DWORD old_protection = 0;
-        const bool writable = VirtualProtect(call + 1, sizeof(std::int32_t), PAGE_EXECUTE_READWRITE,
-                                             &old_protection) != FALSE;
-        if (writable)
-        {
-            *reinterpret_cast<std::int32_t *>(call + 1) = g_dispatch_patch.replacement_displacement;
-            DWORD ignored = 0;
-            VirtualProtect(call + 1, sizeof(std::int32_t), old_protection, &ignored);
-            FlushInstructionCache(GetCurrentProcess(), call, 5);
-            g_dispatch_patch.installed = true;
-        }
-        ResumeThreads(threads);
-        return writable;
+        return InstallRelativeCallPatch(
+            call, kDispatchCallBytes.data(), kDispatchCallBytes.size(),
+            reinterpret_cast<void *>(&DispatchHook), g_dispatch_patch,
+            reinterpret_cast<void *volatile *>(&g_dispatch));
     }
 
     bool RestoreFramePatch()
     {
-        if (!g_frame_patch.installed || !g_frame_patch.call)
-            return true;
-        auto threads = SuspendOtherThreads();
-        auto *displacement = reinterpret_cast<std::int32_t *>(g_frame_patch.call + 1);
-        if (*displacement != g_frame_patch.replacement_displacement)
-        {
-            g_frame_patch.installed = false;
-            ResumeThreads(threads);
-            return true;
-        }
-        DWORD old_protection = 0;
-        bool restored = false;
-        if (VirtualProtect(displacement, sizeof(*displacement), PAGE_EXECUTE_READWRITE,
-                           &old_protection))
-        {
-            *displacement = g_frame_patch.original_displacement;
-            DWORD ignored = 0;
-            VirtualProtect(displacement, sizeof(*displacement), old_protection, &ignored);
-            FlushInstructionCache(GetCurrentProcess(), g_frame_patch.call, 5);
-            restored = *displacement == g_frame_patch.original_displacement;
-        }
-        if (restored)
-            g_frame_patch.installed = false;
-        ResumeThreads(threads);
-        return restored;
+        return RestoreRelativeCallPatch(g_frame_patch);
     }
 
     bool RestoreDispatchPatch()
     {
-        if (!g_dispatch_patch.installed || !g_dispatch_patch.call)
-            return true;
-        auto threads = SuspendOtherThreads();
-        auto *displacement = reinterpret_cast<std::int32_t *>(g_dispatch_patch.call + 1);
-        if (*displacement != g_dispatch_patch.replacement_displacement)
-        {
-            g_dispatch_patch.installed = false;
-            ResumeThreads(threads);
-            return true;
-        }
-        DWORD old_protection = 0;
-        bool restored = false;
-        if (VirtualProtect(displacement, sizeof(*displacement), PAGE_EXECUTE_READWRITE,
-                           &old_protection))
-        {
-            *displacement = g_dispatch_patch.original_displacement;
-            DWORD ignored = 0;
-            VirtualProtect(displacement, sizeof(*displacement), old_protection, &ignored);
-            FlushInstructionCache(GetCurrentProcess(), g_dispatch_patch.call, 5);
-            restored = *displacement == g_dispatch_patch.original_displacement;
-        }
-        if (restored)
-            g_dispatch_patch.installed = false;
-        ResumeThreads(threads);
-        return restored;
-    }
-
-    void **FindIatSlot(HMODULE module, const char *import_name)
-    {
-        auto *base = reinterpret_cast<std::uint8_t *>(module);
-        const auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-            return nullptr;
-        const auto *nt = reinterpret_cast<IMAGE_NT_HEADERS32 *>(base + dos->e_lfanew);
-        if (nt->Signature != IMAGE_NT_SIGNATURE)
-            return nullptr;
-        const auto directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-        if (!directory.VirtualAddress)
-            return nullptr;
-        auto *descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(base + directory.VirtualAddress);
-        for (; descriptor->Name; ++descriptor)
-        {
-            auto *original = descriptor->OriginalFirstThunk
-                                 ? reinterpret_cast<IMAGE_THUNK_DATA32 *>(base + descriptor->OriginalFirstThunk)
-                                 : reinterpret_cast<IMAGE_THUNK_DATA32 *>(base + descriptor->FirstThunk);
-            auto *thunk = reinterpret_cast<IMAGE_THUNK_DATA32 *>(base + descriptor->FirstThunk);
-            for (; original->u1.AddressOfData; ++original, ++thunk)
-            {
-                if (IMAGE_SNAP_BY_ORDINAL32(original->u1.Ordinal))
-                    continue;
-                const auto *entry =
-                    reinterpret_cast<IMAGE_IMPORT_BY_NAME *>(base + original->u1.AddressOfData);
-                if (std::strcmp(reinterpret_cast<const char *>(entry->Name), import_name) == 0)
-                {
-                    return reinterpret_cast<void **>(&thunk->u1.Function);
-                }
-            }
-        }
-        return nullptr;
-    }
-
-    template <typename Function>
-    bool InstallIatPatch(const char *name, void *replacement, IatPatch &patch,
-                         Function &published_original)
-    {
-        void **slot = FindIatSlot(g_main_module, name);
-        if (!slot || !replacement)
-            return false;
-        DWORD old_protection = 0;
-        if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old_protection))
-            return false;
-        void *const original = *slot;
-        if (!original || original == replacement)
-        {
-            DWORD ignored = 0;
-            VirtualProtect(slot, sizeof(void *), old_protection, &ignored);
-            return false;
-        }
-        patch = {slot, original, replacement, true};
-
-        // Publish the callable original before making the wrapper reachable from
-        // another thread. InterlockedExchangePointer is the release barrier for
-        // both the function pointer and the IatPatch metadata.
-        PublishOriginalBeforeIatReplacement(
-            published_original, original, reinterpret_cast<void *volatile *>(slot), replacement);
-        DWORD ignored = 0;
-        VirtualProtect(slot, sizeof(void *), old_protection, &ignored);
-        return *slot == replacement;
-    }
-
-    bool RestoreIatPatch(IatPatch &patch)
-    {
-        if (!patch.installed || !patch.slot)
-            return true;
-        if (*patch.slot != patch.replacement)
-        {
-            patch.installed = false;
-            return true;
-        }
-        DWORD old_protection = 0;
-        bool restored = false;
-        if (VirtualProtect(patch.slot, sizeof(void *), PAGE_READWRITE, &old_protection))
-        {
-            InterlockedExchangePointer(patch.slot, patch.original);
-            DWORD ignored = 0;
-            VirtualProtect(patch.slot, sizeof(void *), old_protection, &ignored);
-            restored = *patch.slot == patch.original;
-        }
-        if (restored)
-            patch.installed = false;
-        return restored;
-    }
-
-    bool IsExecutableAddress(void *address)
-    {
-        MEMORY_BASIC_INFORMATION info{};
-        if (!address || !VirtualQuery(address, &info, sizeof(info)) || info.State != MEM_COMMIT)
-        {
-            return false;
-        }
-        const DWORD protection = info.Protect & 0xFFu;
-        return protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
-               protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY;
-    }
-
-    bool IsAddressOwnedByModule(void *address, const wchar_t *expected_name)
-    {
-        HMODULE owner = nullptr;
-        if (!address || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                            reinterpret_cast<LPCWSTR>(address), &owner))
-            return false;
-        wchar_t path[MAX_PATH]{};
-        const DWORD length = GetModuleFileNameW(owner, path, _countof(path));
-        if (!length || length >= _countof(path))
-            return false;
-        const wchar_t *name = wcsrchr(path, L'\\');
-        name = name ? name + 1 : path;
-        return _wcsicmp(name, expected_name) == 0;
+        return RestoreRelativeCallPatch(g_dispatch_patch);
     }
 
     bool ValidateSteamFunctions()
     {
-        if (!g_steam_interface || !g_steam_vtable)
-            return false;
-        __try
-        {
-            return *reinterpret_cast<void ***>(g_steam_interface) == g_steam_vtable &&
-                   g_steam_vtable[0] == g_steam_functions[0] &&
-                   g_steam_vtable[1] == g_steam_functions[1] &&
-                   g_steam_vtable[2] == g_steam_functions[2] &&
-                   IsAddressOwnedByModule(g_steam_functions[0], L"steamclient.dll") &&
-                   IsAddressOwnedByModule(g_steam_functions[1], L"steamclient.dll") &&
-                   IsAddressOwnedByModule(g_steam_functions[2], L"steamclient.dll");
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return false;
-        }
+        return ValidateSteamNetworking006(
+            {g_steam_interface, g_steam_vtable, g_steam_functions});
     }
 
     bool TryCaptureSteamContextUnsafe(void *context)
     {
-        if (!context)
-            return false;
-        void *interface_pointer = *reinterpret_cast<void **>(context);
-        if (!interface_pointer)
-            return false;
-        void **vtable = *reinterpret_cast<void ***>(interface_pointer);
-        if (!vtable || !IsExecutableAddress(vtable[0]) || !IsExecutableAddress(vtable[1]) ||
-            !IsExecutableAddress(vtable[2]))
-            return false;
-        if (!IsAddressOwnedByModule(vtable[0], L"steamclient.dll") ||
-            !IsAddressOwnedByModule(vtable[1], L"steamclient.dll") ||
-            !IsAddressOwnedByModule(vtable[2], L"steamclient.dll"))
+        SteamNetworking006Context captured{};
+        const SteamContextCaptureResult result = CaptureSteamNetworking006(context, captured);
+        if (result == SteamContextCaptureResult::OwnerMismatch)
         {
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::SteamVtableOwnerMismatch,
                              "DORMANT：检测到未知 Steam 网络 Hook",
@@ -924,17 +272,19 @@ namespace
             InterlockedExchange(&g_steam_context_state, -1);
             return false;
         }
-        g_steam_interface = interface_pointer;
-        g_steam_vtable = vtable;
-        g_steam_functions = {vtable[0], vtable[1], vtable[2]};
-        g_steam_send = reinterpret_cast<SteamSendFn>(vtable[0]);
-        g_steam_available = reinterpret_cast<SteamPacketAvailableFn>(vtable[1]);
-        g_steam_receive = reinterpret_cast<SteamReceiveFn>(vtable[2]);
+        if (result != SteamContextCaptureResult::Captured)
+            return false;
+        g_steam_interface = captured.interface_pointer;
+        g_steam_vtable = captured.vtable;
+        g_steam_functions = captured.functions;
+        g_steam_send = reinterpret_cast<SteamSendFn>(captured.functions[0]);
+        g_steam_available = reinterpret_cast<SteamPacketAvailableFn>(captured.functions[1]);
+        g_steam_receive = reinterpret_cast<SteamReceiveFn>(captured.functions[2]);
         InterlockedExchange(&g_steam_context_state, 1);
         PublishEvent(IpcEventType::SteamContext,
                      "SteamNetworking006 已捕获并缓存原函数（未修改虚表）",
-                     reinterpret_cast<std::uintptr_t>(interface_pointer),
-                     reinterpret_cast<std::uintptr_t>(vtable));
+                     reinterpret_cast<std::uintptr_t>(captured.interface_pointer),
+                     reinterpret_cast<std::uintptr_t>(captured.vtable));
         return true;
     }
 
@@ -961,105 +311,23 @@ namespace
         return result;
     }
 
-    enum class LocalSteamIdResult
-    {
-        Waiting,
-        Ready,
-        MissingExports
-    };
-
-    LocalSteamIdResult ResolveLocalSteamId(std::uint64_t &steam_id)
-    {
-        steam_id = 0;
-        HMODULE steam_api = GetModuleHandleW(L"steam_api.dll");
-        if (!steam_api)
-            return LocalSteamIdResult::Waiting;
-        const auto get_h_user = reinterpret_cast<SteamGetHUserFn>(
-            GetProcAddress(steam_api, "SteamAPI_GetHSteamUser"));
-        const auto find_interface = reinterpret_cast<SteamFindUserInterfaceFn>(
-            GetProcAddress(steam_api, "SteamInternal_FindOrCreateUserInterface"));
-        const auto get_id = reinterpret_cast<SteamGetIdFn>(
-            GetProcAddress(steam_api, "SteamAPI_ISteamUser_GetSteamID"));
-        if (!get_h_user || !find_interface || !get_id)
-            return LocalSteamIdResult::MissingExports;
-        static constexpr const char *versions[] = {
-            "SteamUser023",
-            "SteamUser022",
-            "SteamUser021",
-            "SteamUser020",
-            "SteamUser019",
-        };
-        const std::int32_t user = get_h_user();
-        if (!user)
-            return LocalSteamIdResult::Waiting;
-        for (const char *version : versions)
-        {
-            void *interface_pointer = find_interface(user, version);
-            if (!interface_pointer)
-                continue;
-            steam_id = get_id(interface_pointer);
-            if (steam_id)
-                return LocalSteamIdResult::Ready;
-        }
-        return LocalSteamIdResult::Waiting;
-    }
-
-    enum class RosterReadResult
-    {
-        Waiting,
-        FewerThanTwo,
-        Ready,
-        TooMany,
-        Invalid,
-        LocalMismatch,
-    };
-
-    RosterReadResult ReadRoster(void *sync_manager, std::uint64_t local_id,
-                                std::uint64_t &remote_id)
-    {
-        remote_id = 0;
-        __try
-        {
-            auto **first = *reinterpret_cast<void ***>(sync_manager);
-            auto **last = *reinterpret_cast<void ***>(static_cast<std::uint8_t *>(sync_manager) + 4);
-            auto **capacity = *reinterpret_cast<void ***>(static_cast<std::uint8_t *>(sync_manager) + 8);
-            if (!first && !last)
-                return RosterReadResult::FewerThanTwo;
-            if (!first || !last || last < first || capacity < last)
-                return RosterReadResult::Waiting;
-            const std::ptrdiff_t count = last - first;
-            if (count < 2)
-                return RosterReadResult::FewerThanTwo;
-            if (count > 2)
-                return RosterReadResult::TooMany;
-            std::uint64_t ids[2]{};
-            for (int index = 0; index < 2; ++index)
-            {
-                auto *device = static_cast<std::uint8_t *>(first[index]);
-                auto *identity = device ? *reinterpret_cast<std::uint8_t **>(device + 0x374) : nullptr;
-                if (!identity)
-                    return RosterReadResult::Waiting;
-                ids[index] = *reinterpret_cast<std::uint64_t *>(identity + 8);
-            }
-            if (!ids[0] || !ids[1] || ids[0] == ids[1])
-                return RosterReadResult::Invalid;
-            const bool first_local = ids[0] == local_id;
-            const bool second_local = ids[1] == local_id;
-            if (first_local == second_local)
-                return RosterReadResult::LocalMismatch;
-            remote_id = first_local ? ids[1] : ids[0];
-            return RosterReadResult::Ready;
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            return RosterReadResult::Waiting;
-        }
-    }
-
-    bool DiscoverCompatibility(void *sync_manager)
+    bool DiscoverCompatibility(void *sync_manager, std::uint32_t frame)
     {
         if (!g_shared || InterlockedCompareExchange(&g_unloading, 0, 0) != 0)
             return false;
+        if (g_require_new_baseline)
+        {
+            if (sync_manager == g_retired_session_manager &&
+                frame >= g_retired_baseline_frame)
+            {
+                SetCompatibility(CompatibilityState::WaitingForRoster, ErrorCode::None,
+                                 "DORMANT：等待新 session manager 或 online frame baseline");
+                return false;
+            }
+            g_require_new_baseline = false;
+            g_retired_session_manager = nullptr;
+            g_roster_stability.Reset();
+        }
         if (GetModuleHandleW(L"tractor_beam_native_hook.dll"))
         {
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::ThirdPartyHook,
@@ -1092,7 +360,7 @@ namespace
                                     : static_cast<std::uint32_t>(BackendKind::Unknown);
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::BackendMismatch,
                              "DORMANT：当前网络后端不受支持",
-                             "V2/M4 仅支持 backend 2 / SteamNetworking006");
+                             "V2/M5 仅支持 backend 2 / SteamNetworking006");
             return false;
         }
         g_shared->backend = static_cast<std::uint32_t>(BackendKind::Steam);
@@ -1137,13 +405,12 @@ namespace
                 return false;
             }
         }
-        std::uint64_t remote_id = 0;
-        const auto roster = ReadRoster(sync_manager, g_local_steam_id, remote_id);
-        if (roster == RosterReadResult::Waiting ||
-            roster == RosterReadResult::FewerThanTwo)
+        GroupRoster observed{};
+        const auto roster = ReadGroupSteamRoster(sync_manager, g_local_steam_id, observed);
+        if (roster == RosterReadResult::Waiting || roster == RosterReadResult::FewerThanTwo)
         {
             SetCompatibility(CompatibilityState::WaitingForRoster, ErrorCode::None,
-                             "DORMANT：等待恰好两个 Steam 玩家");
+                             "DORMANT：等待稳定的 2–4 Steam peer roster");
             return false;
         }
         if (roster != RosterReadResult::Ready)
@@ -1153,30 +420,34 @@ namespace
                                         : ErrorCode::RosterShape;
             SetCompatibility(CompatibilityState::Unsupported, error,
                              "DORMANT：不支持当前玩家布局",
-                             "V2/M4 要求恰好两个不同 SteamID64 且本地身份唯一匹配");
+                             "V2/M5 要求 2–4 个不同 SteamID64 且本地身份唯一匹配");
             return false;
         }
-        if (g_remote_steam_id && g_remote_steam_id != remote_id && g_session)
+        const RosterStabilityResult stability =
+            g_roster_stability.Observe(observed, g_roster.peer_count != 0);
+        if (stability == RosterStabilityResult::Waiting)
         {
-            FailRuntime(ErrorCode::RosterShape, "已冻结的远端 Steam peer 发生变化",
-                        g_session->State() == RuntimeState::Active);
+            SetCompatibility(CompatibilityState::WaitingForRoster, ErrorCode::None,
+                             "DORMANT：等待第二次一致 roster 观察");
             return false;
         }
-        const bool roster_changed = g_remote_steam_id != remote_id;
-        g_remote_steam_id = remote_id;
-        g_local_slot = g_local_steam_id < g_remote_steam_id ? 0u : 1u;
-        InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(&g_shared->local_peer_token),
-                              static_cast<LONG64>(g_local_steam_id % 1000000));
-        InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(&g_shared->remote_peer_token),
-                              static_cast<LONG64>(g_remote_steam_id % 1000000));
+        if (stability == RosterStabilityResult::Changed)
+            return false;
+        const bool roster_changed = g_roster.peer_count == 0 || g_roster != observed;
+        g_roster = g_roster_stability.Frozen();
+        g_local_slot = g_roster.local_slot;
+        g_shared->peer_count = g_roster.peer_count;
+        g_shared->local_slot = g_local_slot;
+        g_shared->coordinator_slot = 0;
+        g_shared->frozen_slot_mask = g_roster.frozen_slot_mask;
         SetCompatibility(CompatibilityState::Ready, ErrorCode::None,
                          InterlockedCompareExchange(&g_start_requested, 0, 0)
-                             ? "Steam 双 peer Ready；等待正式 session"
-                             : "DORMANT：Steam 双 peer Ready；等待 Lua Start");
+                             ? "Steam group Ready；等待正式 session"
+                             : "DORMANT：Steam group Ready；等待 Lua Start");
         if (roster_changed)
         {
-            PublishEvent(IpcEventType::Roster, "V2 双 peer roster 已冻结（SteamID 已脱敏）",
-                         g_local_steam_id % 1000000, g_remote_steam_id % 1000000);
+            PublishEvent(IpcEventType::Roster, "V2/M5 group roster 已冻结",
+                         g_roster.peer_count, g_roster.frozen_slot_mask);
         }
         return true;
     }
@@ -1229,8 +500,9 @@ namespace
             return fail(ErrorCode::SteamFunctionsChanged,
                         "SteamNetworking006 function pointers changed after validation");
         }
-        std::uint64_t remote_id = 0;
-        const RosterReadResult roster = ReadRoster(sync_manager, g_local_steam_id, remote_id);
+        GroupRoster observed{};
+        const RosterReadResult roster =
+            ReadGroupSteamRoster(sync_manager, g_local_steam_id, observed);
         if (roster == RosterReadResult::Waiting)
         {
             // A transient vector/identity read is not proof that the original
@@ -1239,7 +511,7 @@ namespace
             g_roster_end_tracker.ObserveReady();
             return SessionEnvironmentResult::PendingEnd;
         }
-        if (roster == RosterReadResult::FewerThanTwo)
+        if (roster != RosterReadResult::Ready)
         {
             if (!g_roster_end_tracker.ObserveMissing())
             {
@@ -1248,12 +520,14 @@ namespace
             return SessionEnvironmentResult::Ended;
         }
         g_roster_end_tracker.ObserveReady();
-        if (roster != RosterReadResult::Ready || remote_id != g_remote_steam_id)
+        const RosterStabilityResult stability = g_roster_stability.Observe(observed, true);
+        if (stability == RosterStabilityResult::Changed)
         {
-            return fail(ErrorCode::RosterShape,
-                        "frozen two-peer roster changed during the sidecar session");
+            return SessionEnvironmentResult::Ended;
         }
-        return SessionEnvironmentResult::Ready;
+        return stability == RosterStabilityResult::Stable
+                   ? SessionEnvironmentResult::Ready
+                   : SessionEnvironmentResult::PendingEnd;
     }
 
     void *__cdecl SteamContextInitHook(void *init_data)
@@ -1308,6 +582,29 @@ namespace
         return nullptr;
     }
 
+    std::uint64_t PeerTokenForSlot(std::uint32_t slot)
+    {
+        return g_shared && slot < kMaximumPeerCount ? g_shared->peer_tokens[slot] : 0;
+    }
+
+    void UpdateReceivedThroughSummary()
+    {
+        if (!g_shared || g_roster.peer_count < 2)
+            return;
+        std::uint32_t minimum = UINT32_MAX;
+        for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+        {
+            const std::uint32_t through = slot == g_local_slot
+                                              ? g_local_sealer.SealedThrough()
+                                              : g_remote_stores[slot].DisplayThrough();
+            InterlockedExchange(&g_shared->received_through_by_slot[slot],
+                                static_cast<LONG>(through));
+            if (slot != g_local_slot)
+                minimum = (std::min)(minimum, through);
+        }
+        InterlockedExchange(&g_shared->received_through, static_cast<LONG>(minimum));
+    }
+
     void PublishOperationEvent(IpcEventType type, const char *text, std::uint32_t frame,
                                std::uint32_t sender_slot, const CustomFrameOpV1 &operation,
                                ErrorCode error = ErrorCode::None)
@@ -1317,10 +614,10 @@ namespace
             return;
         event->error = static_cast<std::uint32_t>(error);
         event->session_token = SessionToken(g_session ? g_session->Session() : SessionId{});
-        event->peer_token = (sender_slot == g_local_slot ? g_local_steam_id : g_remote_steam_id) %
-                            1000000;
+        event->peer_token = PeerTokenForSlot(sender_slot);
         event->operation_frame = frame;
         event->sender_slot = sender_slot;
+        event->recipient_slot = UINT32_MAX;
         event->port = operation.port;
         event->opcode = operation.opcode;
         event->payload = operation.payload;
@@ -1328,60 +625,63 @@ namespace
         CommitEvent(event);
     }
 
-    class RuntimeCallbacks final : public ISessionCallbacks
+    class RuntimeCallbacks final : public IGroupCallbacks
     {
     public:
-        ErrorCode OnFrameBatch(const DecodedFrameBatch &batch,
+        ErrorCode OnFrameBatch(std::uint16_t sender_slot, bool sender_committed,
+                               const DecodedFrameBatch &batch,
                                std::uint32_t local_online_frame) override
         {
+            (void)sender_committed;
             if (!EnsureFrameStores(local_online_frame))
                 return ErrorCode::FrameStateViolation;
-            std::uint64_t inserted = 0;
-            std::uint64_t duplicates = 0;
+            if (sender_slot >= g_roster.peer_count || sender_slot == g_local_slot)
+                return ErrorCode::PacketSender;
+            std::array<bool, kMaxBatchRecords> new_records{};
             for (std::uint16_t index = 0; index < batch.count; ++index)
             {
                 const std::uint32_t frame = batch.first_frame + index;
                 const auto &operation = batch.records[index];
                 if (!IsCanonicalOperation(operation))
                     return ErrorCode::FrameUnknownPort;
-                if (!IsNoOp(operation))
-                {
-                    if (!g_session || g_session->State() != RuntimeState::Active)
-                    {
-                        return ErrorCode::NonEmptyOperationUnsupported;
-                    }
-                    if (!FindManifest(operation.port))
-                        return ErrorCode::FrameUnknownPort;
-                }
-                const auto result = g_remote_store.Insert(frame, operation,
-                                                          local_online_frame);
-                if (result == FrameStoreResult::Inserted)
+                if (!IsNoOp(operation) && !FindManifest(operation.port))
+                    return ErrorCode::FrameUnknownPort;
+                const auto *existing = g_remote_stores[sender_slot].FindAny(frame);
+                new_records[index] = existing == nullptr;
+                if (existing && std::memcmp(existing, &operation, sizeof(operation)) != 0)
+                    return ErrorCode::FrameConflict;
+            }
+            const FrameStoreResult result = g_remote_stores[sender_slot].InsertBatchAtomic(
+                batch.first_frame, batch.records.data(), batch.count, local_online_frame);
+            if (result != FrameStoreResult::Inserted && result != FrameStoreResult::Duplicate)
+                return FrameStoreError(result);
+            std::uint64_t inserted = 0;
+            std::uint64_t duplicates = 0;
+            for (std::uint16_t index = 0; index < batch.count; ++index)
+            {
+                if (new_records[index])
                 {
                     ++inserted;
-                    if (!IsNoOp(operation))
+                    if (!IsNoOp(batch.records[index]))
                     {
                         InterlockedIncrement64(&g_shared->non_empty_received);
                         PublishOperationEvent(IpcEventType::SyncRecordReceived,
                                               "non-empty record received",
-                                              frame, 1u - g_local_slot, operation);
+                                              batch.first_frame + index, sender_slot,
+                                              batch.records[index]);
                     }
                 }
-                else if (result == FrameStoreResult::Duplicate)
-                {
-                    ++duplicates;
-                }
                 else
-                {
-                    return FrameStoreError(result);
-                }
+                    ++duplicates;
             }
             if (g_shared)
             {
                 InterlockedIncrement64(&g_shared->batches_received);
                 InterlockedAdd64(&g_shared->records_received, static_cast<LONG64>(inserted));
                 InterlockedAdd64(&g_shared->duplicate_records, static_cast<LONG64>(duplicates));
-                InterlockedExchange(&g_shared->received_through,
-                                    static_cast<LONG>(g_remote_store.DisplayThrough()));
+                InterlockedAdd64(&g_shared->records_received_by_slot[sender_slot],
+                                 static_cast<LONG64>(inserted));
+                UpdateReceivedThroughSummary();
             }
             return ErrorCode::None;
         }
@@ -1393,8 +693,17 @@ namespace
         bool Send(std::uint64_t remote_steam_id, const void *data, std::uint32_t size,
                   int send_mode, int channel) override
         {
+            std::uint16_t recipient_slot = UINT16_MAX;
+            for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+            {
+                if (slot != g_local_slot && g_roster.steam_ids[slot] == remote_steam_id)
+                {
+                    recipient_slot = slot;
+                    break;
+                }
+            }
             if (!g_shared || !ValidateSteamFunctions() || !g_steam_send ||
-                remote_steam_id != g_remote_steam_id)
+                recipient_slot == UINT16_MAX)
             {
                 return false;
             }
@@ -1408,6 +717,7 @@ namespace
             if (sent)
             {
                 InterlockedIncrement64(&g_shared->packets_sent);
+                InterlockedIncrement64(&g_shared->packets_sent_by_slot[recipient_slot]);
                 std::uint32_t first_frame = 0;
                 std::uint16_t count = 0;
                 if (header.kind == static_cast<std::uint8_t>(MessageKind::FrameBatch) &&
@@ -1424,7 +734,8 @@ namespace
                                  : IpcEventType::SyncHandshake,
                              "channel 0xFD packet sent", first_frame, size,
                              header.message_sequence, SessionToken(g_session ? g_session->Session() : SessionId{}),
-                             g_local_steam_id % 1000000, header.crc32, header.kind, count);
+                              PeerTokenForSlot(recipient_slot), header.crc32, header.kind, count,
+                              0, g_local_slot, 0, 0, 0, recipient_slot);
             }
             return sent;
         }
@@ -1460,8 +771,9 @@ namespace
                      std::uint64_t remote_steam_id) override
         {
             DecodedPacket retired{};
+            std::uint16_t sender_slot = UINT16_MAX;
             const RetiredPacketResult retired_result = g_retired_session_filter.Consume(
-                packet, size, remote_steam_id, retired);
+                packet, size, remote_steam_id, retired, sender_slot);
             if (retired_result == RetiredPacketResult::Discarded)
             {
                 InterlockedIncrement64(&g_shared->packets_received);
@@ -1482,11 +794,23 @@ namespace
                              "channel 0xFD stale packet received and discarded",
                              first_frame, size, retired.header.message_sequence,
                              SessionToken(g_retired_session_filter.Session()),
-                             remote_steam_id % 1000000, retired.header.crc32,
-                             retired.header.kind, count);
+                              0, retired.header.crc32, retired.header.kind, count,
+                              0, sender_slot, 0, 0, 0, g_local_slot);
                 return true;
             }
-            if (!g_session || !g_session->Receive(packet, size, frame_, now_ms_))
+            if (retired_result == RetiredPacketResult::Invalid)
+            {
+                FailRuntime(ErrorCode::PacketSequence,
+                            "retired group packet failed tombstone validation",
+                            g_session && g_session->State() == RuntimeState::Active);
+                return false;
+            }
+            sender_slot = g_runtime_transport
+                              ? g_runtime_transport->FindCurrentSlot(remote_steam_id)
+                              : UINT16_MAX;
+            if (!g_session || sender_slot == UINT16_MAX ||
+                !g_session->Receive(packet, size, sender_slot, remote_steam_id,
+                                    frame_, now_ms_))
             {
                 if (g_session)
                 {
@@ -1496,6 +820,7 @@ namespace
                 return false;
             }
             InterlockedIncrement64(&g_shared->packets_received);
+            InterlockedIncrement64(&g_shared->packets_received_by_slot[sender_slot]);
             SidecarHeaderV1 header{};
             std::memcpy(&header, packet, sizeof(header));
             std::uint32_t first_frame = 0;
@@ -1513,7 +838,8 @@ namespace
                              : IpcEventType::SyncHandshake,
                          "channel 0xFD packet received", first_frame, size,
                          header.message_sequence, SessionToken(g_session->Session()),
-                         remote_steam_id % 1000000, header.crc32, header.kind, count);
+                          PeerTokenForSlot(sender_slot), header.crc32, header.kind, count,
+                          0, sender_slot, 0, 0, 0, g_local_slot);
             return true;
         }
 
@@ -1615,6 +941,73 @@ namespace
         std::memcpy(g_shared->session_id, g_session->Session().data(), g_session->Session().size());
         InterlockedExchange(&g_shared->activation_frame,
                             static_cast<LONG>(g_session->ActivationFrame()));
+        InterlockedExchange(&g_shared->activation_ready_mask,
+                            static_cast<LONG>(g_session->ActivationReadyMask()));
+        if (g_session->ActivationReadyMask() != g_last_published_ready_mask)
+        {
+            g_last_published_ready_mask = g_session->ActivationReadyMask();
+            PublishEvent(IpcEventType::GroupActivationReady,
+                         "group activation ready mask advanced",
+                         g_last_published_ready_mask, g_roster.frozen_slot_mask,
+                         0, SessionToken(g_session->Session()));
+        }
+        if (g_session->Committed() && !g_commit_event_published)
+        {
+            g_commit_event_published = true;
+            PublishEvent(IpcEventType::GroupActivationCommit,
+                         "group activation committed",
+                         g_session->ActivationFrame(), g_roster.frozen_slot_mask,
+                         0, SessionToken(g_session->Session()));
+        }
+        for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+        {
+            InterlockedExchange64(&g_shared->next_receive_sequence_by_slot[slot],
+                                  static_cast<LONG64>(slot == g_local_slot
+                                                          ? 0
+                                                          : g_session->NextReceiveSequence(slot)));
+        }
+        if (g_session->SessionBound())
+        {
+            for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+            {
+                std::uint64_t token = 0;
+                if (ComputePeerToken(g_session->Session(), g_roster.steam_ids[slot], token))
+                    g_shared->peer_tokens[slot] = token;
+            }
+            g_shared->local_peer_token = PeerTokenForSlot(g_local_slot);
+            g_shared->remote_peer_token = 0;
+            for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+            {
+                if (slot != g_local_slot)
+                {
+                    g_shared->remote_peer_token = PeerTokenForSlot(slot);
+                    break;
+                }
+            }
+            if (!g_roster_event_published)
+            {
+                std::uint64_t roster_hash_prefix = 0;
+                std::memcpy(&roster_hash_prefix, g_roster.roster_hash.data(),
+                            sizeof(roster_hash_prefix));
+                PublishEvent(IpcEventType::GroupRosterFrozen,
+                             "M5 group roster frozen", roster_hash_prefix,
+                             g_roster.frozen_slot_mask, 0,
+                             SessionToken(g_session->Session()),
+                             PeerTokenForSlot(g_local_slot), 0, 0,
+                             g_roster.peer_count, 0, g_local_slot);
+                g_roster_event_published = true;
+                for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+                {
+                    if (slot == g_local_slot)
+                        continue;
+                    PublishEvent(IpcEventType::GroupPeerLink,
+                                 "full-mesh peer link frozen", g_local_slot, slot,
+                                 0, SessionToken(g_session->Session()),
+                                 PeerTokenForSlot(slot), 0, 0, 0, 0,
+                                 g_local_slot, 0, 0, 0, slot);
+                }
+            }
+        }
     }
 
     bool StartSession(void *manager, std::uint32_t frame, std::uint64_t now_ms)
@@ -1623,27 +1016,36 @@ namespace
             return true;
         if (!g_runtime_steam_api || !g_runtime_callbacks)
             return false;
-        SessionConfig config{};
+        GroupSessionConfig config{};
         config.build_hash = g_build_hash;
         config.manifest_hash = g_manifest_hash;
-        config.local_steam_id = g_local_steam_id;
-        config.remote_steam_id = g_remote_steam_id;
+        config.roster_hash = g_roster.roster_hash;
+        config.steam_ids = g_roster.steam_ids;
+        config.peer_count = g_roster.peer_count;
+        config.local_slot = g_roster.local_slot;
         config.local_online_frame = frame;
-        if (!ComputeRosterHash(g_local_steam_id, g_remote_steam_id, config.roster_hash))
+        if (config.peer_count < 2 || config.local_slot >= config.peer_count)
         {
-            FailRuntime(ErrorCode::RosterShape, "failed to compute frozen roster hash", false);
+            FailRuntime(ErrorCode::GroupPeerCountMismatch,
+                        "frozen group roster is unavailable", false);
             return false;
         }
         SessionId session{};
-        if (g_local_steam_id < g_remote_steam_id && !GenerateSessionId(session))
+        if (g_local_slot == 0 && !GenerateSessionId(session))
         {
-            FailRuntime(ErrorCode::HandshakeMismatch, "failed to generate session ID", false);
+            FailRuntime(ErrorCode::GroupHandshakeMismatch,
+                        "failed to generate group session ID", false);
             return false;
         }
-        g_runtime_transport = std::make_unique<SteamSidecarTransport>(
-            *g_runtime_steam_api, g_remote_steam_id);
-        g_session = std::make_unique<SessionProtocolEngine>(*g_runtime_transport,
-                                                            *g_runtime_callbacks);
+        g_runtime_transport = std::make_unique<SteamSidecarMeshTransport>(
+            *g_runtime_steam_api, g_roster.steam_ids, g_roster.peer_count,
+            g_roster.local_slot);
+        if (g_retired_roster.peer_count != 0)
+            g_runtime_transport->SetRetiredRoster(g_retired_roster.steam_ids,
+                                                  g_retired_roster.peer_count,
+                                                  g_retired_roster.local_slot);
+        g_session = std::make_unique<GroupSessionProtocolEngine>(*g_runtime_transport,
+                                                                 *g_runtime_callbacks);
         if (!g_session->Start(config, session, now_ms))
         {
             FailRuntime(g_session->Error(), g_session->ErrorText(), false);
@@ -1654,7 +1056,7 @@ namespace
                                                 ? "HELLO：coordinator 已发送正式 HELLO"
                                                 : "DISCOVERING：等待 coordinator HELLO");
         PublishSessionFlags();
-        PublishEvent(IpcEventType::SyncHandshake, "正式 V2/M4 session 已启动",
+        PublishEvent(IpcEventType::SyncHandshake, "正式 V2/M5 group session 已启动",
                      g_local_slot, frame, 0, SessionToken(g_session->Session()));
         return true;
     }
@@ -1664,7 +1066,11 @@ namespace
         if (g_frame_stores_initialized)
             return true;
         g_local_sealer.Reset(frame);
-        g_remote_store.Reset(frame, FrameSlotState::ReceivedRemote);
+        for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+        {
+            if (slot != g_local_slot)
+                g_remote_stores[slot].Reset(frame, FrameSlotState::ReceivedRemote);
+        }
         g_frame_stores_initialized = true;
         g_warmup_prefix_retired = false;
         if (g_shared)
@@ -1676,7 +1082,7 @@ namespace
         return true;
     }
 
-    bool SealAndSend(std::uint32_t frame)
+    bool SealAndSend(std::uint32_t frame, std::uint64_t now_ms)
     {
         if (!g_session || !EnsureFrameStores(frame))
             return false;
@@ -1689,22 +1095,72 @@ namespace
         const std::uint32_t target = frame + kLeadFrames;
         for (;;)
         {
-            SealedFrameBatch batch{};
-            const auto result = g_local_sealer.PrepareBatch(target, batch);
-            if (result == FrameStoreResult::Missing)
-                break;
-            if (result != FrameStoreResult::Inserted)
+            if (!g_prepared_fanout.active)
             {
-                FailRuntime(FrameStoreError(result), "local frame batch prepare failed",
-                            g_session->State() == RuntimeState::Active);
-                return false;
+                SealedFrameBatch batch{};
+                const auto result = g_local_sealer.PrepareBatch(target, batch);
+                if (result == FrameStoreResult::Missing)
+                    break;
+                if (result != FrameStoreResult::Inserted)
+                {
+                    FailRuntime(FrameStoreError(result), "local frame batch prepare failed",
+                                g_session->State() == RuntimeState::Active);
+                    return false;
+                }
+                g_prepared_fanout.batch = batch;
+                g_prepared_fanout.recipient_mask =
+                    g_roster.frozen_slot_mask & ~(1u << g_local_slot);
+                g_prepared_fanout.sent_mask = 0;
+                g_prepared_fanout.first_attempt_ms = now_ms;
+                g_prepared_fanout.sender_committed = g_session->Committed();
+                g_prepared_fanout.active = true;
             }
-            if (!g_session->SendFrameBatch(batch.first_frame, batch.records.data(), batch.count))
+            bool send_failed = false;
+            for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
             {
-                FailRuntime(g_session->Error(), g_session->ErrorText(),
-                            g_session->State() == RuntimeState::FailedFatal);
-                return false;
+                const std::uint32_t bit = 1u << slot;
+                if ((g_prepared_fanout.recipient_mask & bit) == 0 ||
+                    (g_prepared_fanout.sent_mask & bit) != 0)
+                    continue;
+                if (g_session->SendFrameBatchTo(
+                        slot, g_prepared_fanout.batch.first_frame,
+                        g_prepared_fanout.batch.records.data(),
+                        g_prepared_fanout.batch.count,
+                        g_prepared_fanout.sender_committed))
+                {
+                    g_prepared_fanout.sent_mask |= bit;
+                    PublishEvent(IpcEventType::GroupFanoutProgress,
+                                 "frame batch fan-out recipient accepted",
+                                 g_prepared_fanout.sent_mask,
+                                 g_prepared_fanout.recipient_mask, 0,
+                                 SessionToken(g_session->Session()),
+                                 PeerTokenForSlot(slot), 0,
+                                 static_cast<std::uint16_t>(MessageKind::FrameBatch),
+                                 g_prepared_fanout.batch.count,
+                                 g_prepared_fanout.batch.first_frame,
+                                 g_local_slot, 0, 0, 0, slot);
+                }
+                else
+                {
+                    send_failed = true;
+                    InterlockedIncrement64(&g_shared->fanout_retry_count);
+                }
             }
+            const std::uint32_t pending = g_prepared_fanout.recipient_mask &
+                                          ~g_prepared_fanout.sent_mask;
+            InterlockedExchange(&g_shared->fanout_pending_mask, static_cast<LONG>(pending));
+            if (pending != 0)
+            {
+                if (now_ms - g_prepared_fanout.first_attempt_ms >= kReadyStallTimeoutMs)
+                {
+                    FailRuntime(ErrorCode::GroupFanoutTimeout,
+                                "frame batch fan-out timed out after five seconds",
+                                g_session->State() == RuntimeState::Active);
+                    return false;
+                }
+                return !send_failed;
+            }
+            const SealedFrameBatch batch = g_prepared_fanout.batch;
             if (g_local_sealer.CommitBatch(batch) != FrameStoreResult::Inserted)
             {
                 FailRuntime(ErrorCode::FrameStateViolation, "sealed batch could not be marked sent",
@@ -1719,6 +1175,7 @@ namespace
                                       static_cast<LONG64>(g_local_sealer.PendingCount()));
                 InterlockedExchange(&g_shared->sealed_through,
                                     static_cast<LONG>(g_local_sealer.SealedThrough()));
+                UpdateReceivedThroughSummary();
             }
             for (std::uint16_t index = 0; index < batch.count; ++index)
             {
@@ -1728,14 +1185,22 @@ namespace
                 PublishOperationEvent(IpcEventType::SyncRecordSealed,
                                       "non-empty record sealed and sent",
                                       batch.first_frame + index, g_local_slot,
-                                      batch.records[index]);
+                                       batch.records[index]);
             }
+            g_prepared_fanout.Reset();
+            InterlockedExchange(&g_shared->fanout_pending_mask, 0);
         }
         const std::uint32_t activation = g_session->ActivationFrame();
         if (g_session->State() == RuntimeState::Warmup && activation != 0)
         {
-            if (!g_session->SetActivationRecordsReady(g_local_sealer.Contains(activation),
-                                                      g_remote_store.Contains(activation)))
+            bool all_slots_ready = g_local_sealer.Contains(activation);
+            for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+            {
+                if (slot != g_local_slot)
+                    all_slots_ready = all_slots_ready &&
+                                      g_remote_stores[slot].Contains(activation);
+            }
+            if (!g_session->SetActivationRecordsReady(all_slots_ready))
             {
                 FailRuntime(g_session->Error(), g_session->ErrorText(), false);
                 return false;
@@ -1767,7 +1232,12 @@ namespace
 
     bool CustomReady(std::uint32_t frame, std::uint64_t now_ms)
     {
-        const bool ready = g_local_sealer.Contains(frame) && g_remote_store.Contains(frame);
+        bool ready = !g_prepared_fanout.active && g_local_sealer.Contains(frame);
+        for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+        {
+            if (slot != g_local_slot)
+                ready = ready && g_remote_stores[slot].Contains(frame);
+        }
         const ReadyStallResult observation = g_stall_tracker.Observe(ready, now_ms);
         if (observation == ReadyStallResult::Ready)
             return true;
@@ -1806,23 +1276,46 @@ namespace
     void RequestSessionReset(bool notify_remote = true,
                              ManifestResetMode manifest_mode = ManifestResetMode::Preserve)
     {
+        if (g_session)
+        {
+            g_retired_session_manager = g_session_manager;
+            g_retired_baseline_frame = g_last_observed_frame;
+            g_require_new_baseline = g_retired_session_manager != nullptr;
+        }
         if (g_session && g_session->SessionBound())
         {
-            g_retired_session_filter.Retire(g_session->Session(), g_remote_steam_id,
-                                            g_session->NextReceiveSequence());
+            std::array<std::uint64_t, kMaximumPeerCount> next_receive{};
+            for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+            {
+                if (slot != g_local_slot)
+                    next_receive[slot] = g_session->NextReceiveSequence(slot);
+            }
+            g_retired_session_filter.Retire(g_session->Session(), g_roster.steam_ids,
+                                            g_roster.peer_count, g_roster.local_slot,
+                                            next_receive);
+            g_retired_roster = g_roster;
+            PublishEvent(IpcEventType::GroupSessionEnded,
+                         "M5 group session retired", g_roster.peer_count,
+                         g_roster.frozen_slot_mask, 0,
+                         SessionToken(g_session->Session()));
         }
         if (g_session && notify_remote)
             g_session->EndGracefully();
         g_session.reset();
         g_runtime_transport.reset();
         g_local_sealer = {};
-        g_remote_store = {};
+        g_remote_stores = {};
+        g_prepared_fanout.Reset();
         g_frame_stores_initialized = false;
         g_warmup_prefix_retired = false;
         g_roster_end_tracker.Reset();
+        g_roster_stability.Reset();
         g_session_manager = nullptr;
-        g_remote_steam_id = 0;
+        g_roster = {};
         g_local_slot = UINT32_MAX;
+        g_roster_event_published = false;
+        g_last_published_ready_mask = 0;
+        g_commit_event_published = false;
         g_stall_tracker.Reset();
         g_test_delay_until_ms = 0;
         if (manifest_mode == ManifestResetMode::Clear)
@@ -1833,7 +1326,7 @@ namespace
         else
         {
             // Register/Start belongs to the lifetime of this Lua state, not to one
-            // Steam lobby. Keep the frozen manifest armed for the next two-peer
+            // Steam lobby. Keep the frozen manifest armed for the next group
             // session; shutdown and Lua state replacement still clear the refs.
             InterlockedExchange(&g_manifest_reset_pending, 0);
         }
@@ -1847,6 +1340,26 @@ namespace
             InterlockedExchange(&g_shared->activation_frame, static_cast<LONG>(UINT32_MAX));
             InterlockedExchange64(
                 reinterpret_cast<volatile LONG64 *>(&g_shared->remote_peer_token), 0);
+            InterlockedExchange64(
+                reinterpret_cast<volatile LONG64 *>(&g_shared->local_peer_token), 0);
+            g_shared->peer_count = 0;
+            g_shared->local_slot = UINT32_MAX;
+            g_shared->coordinator_slot = UINT32_MAX;
+            g_shared->frozen_slot_mask = 0;
+            InterlockedExchange(&g_shared->activation_ready_mask, 0);
+            InterlockedExchange(&g_shared->fanout_pending_mask, 0);
+            std::memset(g_shared->peer_tokens, 0, sizeof(g_shared->peer_tokens));
+            for (std::size_t slot = 0; slot < kMaximumPeerCount; ++slot)
+            {
+                InterlockedExchange(&g_shared->received_through_by_slot[slot],
+                                    static_cast<LONG>(UINT32_MAX));
+                InterlockedExchange64(&g_shared->next_receive_sequence_by_slot[slot], 0);
+                InterlockedExchange64(&g_shared->packets_sent_by_slot[slot], 0);
+                InterlockedExchange64(&g_shared->packets_received_by_slot[slot], 0);
+                InterlockedExchange64(&g_shared->records_received_by_slot[slot], 0);
+                InterlockedExchange64(&g_shared->handler_invocations_by_slot[slot], 0);
+            }
+            InterlockedExchange64(&g_shared->fanout_retry_count, 0);
             InterlockedExchange64(&g_shared->pending_local_records, 0);
             InterlockedExchange64(&g_shared->handler_invocations, 0);
             InterlockedExchange64(&g_shared->dispatch_failures, 0);
@@ -1863,7 +1376,7 @@ namespace
                             ? RuntimeState::Dormant
                             : RuntimeState::Stopping,
                         manifest_mode == ManifestResetMode::Preserve
-                            ? "DORMANT：会话已结束；保留 manifest 等待新的双 peer 会话"
+                            ? "DORMANT：会话已结束；保留 manifest 等待新的 group 会话"
                             : "联机会话结束；等待 Lua manifest 清理");
     }
 
@@ -2003,11 +1516,12 @@ namespace
         {
             if (PushRawIsaacTable(state))
             {
-                g_lua_createtable(state, 0, 5);
+                g_lua_createtable(state, 0, 6);
                 RawSetFunction(state, "Register", &LuaRegister);
                 RawSetFunction(state, "Start", &LuaStart);
                 RawSetFunction(state, "IsActive", &LuaIsActive);
                 RawSetFunction(state, "GetLocalSlot", &LuaGetLocalSlot);
+                RawSetFunction(state, "GetPeerCount", &LuaGetPeerCount);
                 RawSetFunction(state, "Send", &LuaSend);
 
                 // Stack: globals, Isaac, Sync. Attach with rawset so a read-only
@@ -2028,7 +1542,7 @@ namespace
         g_lua_state = state;
         if (g_shared)
             InterlockedOr(&g_shared->flags, IpcFlagLuaBound);
-        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync V2/M4 五项 API 已绑定");
+        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync V2/M5 六项 API 已绑定");
         return true;
     }
 
@@ -2116,7 +1630,7 @@ namespace
             InterlockedOr(&g_shared->flags, IpcFlagManifestFrozen | IpcFlagStartRequested);
         }
         PublishEvent(IpcEventType::LuaManifestFrozen,
-                     "manifest 已冻结；等待兼容 Steam 双 peer 后启动");
+                     "manifest 已冻结；等待兼容 Steam group 后启动");
         g_lua_pushboolean(state, 1);
         return 1;
     }
@@ -2136,10 +1650,21 @@ namespace
     {
         if (g_lua_gettop(state) != 0)
             return LuaError(state, "GetLocalSlot takes no arguments");
-        if (g_local_slot > 1)
+        if (g_roster.peer_count < 2 || g_local_slot >= g_roster.peer_count)
             g_lua_pushnil(state);
         else
             g_lua_pushinteger(state, g_local_slot);
+        return 1;
+    }
+
+    int __cdecl LuaGetPeerCount(void *state)
+    {
+        if (g_lua_gettop(state) != 0)
+            return LuaError(state, "GetPeerCount takes no arguments");
+        if (g_roster.peer_count < 2 || g_roster.peer_count > kMaximumPeerCount)
+            g_lua_pushnil(state);
+        else
+            g_lua_pushinteger(state, g_roster.peer_count);
         return 1;
     }
 
@@ -2153,7 +1678,7 @@ namespace
             InterlockedExchange(&g_shared->last_send_target, static_cast<LONG>(target));
             InterlockedExchange(&g_shared->last_send_reject_error, static_cast<LONG>(error));
             PublishOperationEvent(IpcEventType::LuaSendRejected, message, target,
-                                  g_local_slot <= 1 ? g_local_slot : UINT32_MAX,
+                                  g_local_slot < g_roster.peer_count ? g_local_slot : UINT32_MAX,
                                   operation, error);
         }
         return LuaError(state, message);
@@ -2237,38 +1762,6 @@ namespace
                               target, g_local_slot, operation);
         g_lua_pushinteger(state, target);
         return 1;
-    }
-
-    bool ResolveLuaHelpers()
-    {
-        HMODULE lua = GetModuleHandleW(L"Lua5.3.3r.dll");
-        if (!lua)
-            return false;
-#define LUA_EXPORT(target, name)                                            \
-    target = reinterpret_cast<decltype(target)>(GetProcAddress(lua, name)); \
-    if (!(target))                                                          \
-    return false
-        LUA_EXPORT(g_lua_checkstack, "lua_checkstack");
-        LUA_EXPORT(g_lua_gettop, "lua_gettop");
-        LUA_EXPORT(g_lua_settop, "lua_settop");
-        LUA_EXPORT(g_lua_type, "lua_type");
-        LUA_EXPORT(g_lua_createtable, "lua_createtable");
-        LUA_EXPORT(g_lua_pushcclosure, "lua_pushcclosure");
-        LUA_EXPORT(g_lua_rawget, "lua_rawget");
-        LUA_EXPORT(g_lua_rawgeti, "lua_rawgeti");
-        LUA_EXPORT(g_lua_rawset, "lua_rawset");
-        LUA_EXPORT(g_lua_pushnil, "lua_pushnil");
-        LUA_EXPORT(g_lua_pushboolean, "lua_pushboolean");
-        LUA_EXPORT(g_lua_pushinteger, "lua_pushinteger");
-        LUA_EXPORT(g_lua_pushstring, "lua_pushstring");
-        LUA_EXPORT(g_lua_tolstring, "lua_tolstring");
-        LUA_EXPORT(g_lua_tointegerx, "lua_tointegerx");
-        LUA_EXPORT(g_lua_isinteger, "lua_isinteger");
-        LUA_EXPORT(g_lua_pushvalue, "lua_pushvalue");
-        LUA_EXPORT(g_lua_ref, "luaL_ref");
-        LUA_EXPORT(g_lua_unref, "luaL_unref");
-#undef LUA_EXPORT
-        return true;
     }
 
     int __cdecl LuaPcallkHook(void *state, int nargs, int nresults, int errfunc,
@@ -2399,6 +1892,8 @@ namespace
             if (result == HandlerInvokeResult::Success)
             {
                 InterlockedIncrement64(&g_shared->handler_invocations);
+                if (sender_slot < kMaximumPeerCount)
+                    InterlockedIncrement64(&g_shared->handler_invocations_by_slot[sender_slot]);
                 InterlockedExchange(&g_shared->last_dispatch_frame, static_cast<LONG>(frame));
                 InterlockedExchange(&g_shared->last_dispatch_slot, static_cast<LONG>(sender_slot));
                 g_shared->last_dispatch_port = operation.port;
@@ -2443,27 +1938,37 @@ namespace
                                                          InterlockedCompareExchange(&g_shared->dispatch_guard_frame, 0, 0))
                                                    : UINT32_MAX;
         if (guard != DispatchGuardState::Prepared || frame == UINT32_MAX || guard_frame != frame ||
-            g_local_slot > 1)
+            g_roster.peer_count < 2 || g_roster.peer_count > kMaximumPeerCount ||
+            g_local_slot >= g_roster.peer_count)
         {
             failure = ErrorCode::DispatchStateViolation;
             result = original.Call(self, argument);
         }
         else
         {
-            const CustomFrameOpV1 *local = g_local_sealer.Find(frame);
-            const CustomFrameOpV1 *remote = g_remote_store.Find(frame);
-            if (!local || !remote)
+            std::array<CustomFrameOpV1, kMaximumPeerCount> operations{};
+            bool complete = true;
+            for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+            {
+                const CustomFrameOpV1 *operation = slot == g_local_slot
+                                                       ? g_local_sealer.Find(frame)
+                                                       : g_remote_stores[slot].Find(frame);
+                if (!operation)
+                {
+                    complete = false;
+                    break;
+                }
+                operations[slot] = *operation;
+            }
+            if (!complete)
             {
                 failure = ErrorCode::DispatchStateViolation;
                 result = original.Call(self, argument);
             }
             else
             {
-                std::array<CustomFrameOpV1, 2> operations{};
-                operations[g_local_slot] = *local;
-                operations[1u - g_local_slot] = *remote;
                 const DispatchExecutionResult execution = ExecuteDeterministicDispatch(
-                    frame, operations, invoker, original, self, argument);
+                    frame, operations, g_roster.peer_count, invoker, original, self, argument);
                 result = execution.original_result;
                 failure = execution.error;
             }
@@ -2542,7 +2047,7 @@ namespace
             }
             else if (!reset_this_frame)
             {
-                compatible = DiscoverCompatibility(self);
+                compatible = DiscoverCompatibility(self, frame);
             }
             g_last_observed_frame = frame;
             if (!g_session && compatible &&
@@ -2577,7 +2082,8 @@ namespace
                 if (g_session && (g_session->State() == RuntimeState::Warmup ||
                                   g_session->State() == RuntimeState::Active))
                 {
-                    if (!SealAndSend(frame) && g_session->State() == RuntimeState::FailedFatal)
+                    if (!SealAndSend(frame, now_ms) &&
+                        g_session->State() == RuntimeState::FailedFatal)
                     {
                         call_original = false;
                     }
@@ -2603,8 +2109,13 @@ namespace
                                 const std::uint32_t activation = g_session->ActivationFrame();
                                 const std::uint32_t local_retired =
                                     g_local_sealer.RetireBefore(activation);
-                                const std::uint32_t remote_retired =
-                                    g_remote_store.RetireBefore(activation);
+                                std::uint32_t remote_retired = 0;
+                                for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+                                {
+                                    if (slot != g_local_slot)
+                                        remote_retired +=
+                                            g_remote_stores[slot].RetireBefore(activation);
+                                }
                                 g_warmup_prefix_retired = true;
                                 PublishEvent(IpcEventType::ActivationBarrier,
                                              "activation 前 warmup records 已退役",
@@ -2613,7 +2124,7 @@ namespace
                                              static_cast<std::uint16_t>(remote_retired));
                             }
                             SetRuntimeState(RuntimeState::Active,
-                                            "ACTIVE：M4 custom ready gate 与确定性分发已启用");
+                                             "ACTIVE：M5 all-slot ready gate 与确定性分发已启用");
                             PublishSessionFlags();
                         }
                         // The ready gate is required for every ACTIVE frame, not only
@@ -2710,18 +2221,44 @@ namespace
                 FailRuntime(ErrorCode::FrameStateViolation,
                             "base frame update reported success without F to F+1", true);
             }
-            else if (g_local_sealer.Consume(frame) != FrameStoreResult::Inserted ||
-                     g_remote_store.Consume(frame) != FrameStoreResult::Inserted)
+            else
             {
-                FailRuntime(ErrorCode::FrameStateViolation,
-                            "custom records could not be consumed after successful base update", true);
-            }
-            else if (g_shared)
-            {
-                InterlockedExchange(&g_shared->consumed_through, static_cast<LONG>(frame));
-                InterlockedExchange(&g_shared->dispatch_guard_state,
-                                    static_cast<LONG>(DispatchGuardState::Idle));
-                InterlockedExchange(&g_shared->dispatch_guard_frame, static_cast<LONG>(UINT32_MAX));
+                bool can_consume = g_local_sealer.CanConsume(frame);
+                for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+                {
+                    if (slot != g_local_slot)
+                        can_consume = can_consume && g_remote_stores[slot].CanConsume(frame);
+                }
+                if (!can_consume)
+                {
+                    FailRuntime(ErrorCode::FrameStateViolation,
+                                "not all custom records were consumable after base update", true);
+                }
+                else
+                {
+                    bool consumed = g_local_sealer.Consume(frame) == FrameStoreResult::Inserted;
+                    for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
+                    {
+                        if (slot != g_local_slot)
+                            consumed = consumed &&
+                                       g_remote_stores[slot].Consume(frame) ==
+                                           FrameStoreResult::Inserted;
+                    }
+                    if (!consumed)
+                    {
+                        FailRuntime(ErrorCode::FrameStateViolation,
+                                    "custom records failed atomic consume", true);
+                    }
+                    else if (g_shared)
+                    {
+                        InterlockedExchange(&g_shared->consumed_through,
+                                            static_cast<LONG>(frame));
+                        InterlockedExchange(&g_shared->dispatch_guard_state,
+                                            static_cast<LONG>(DispatchGuardState::Idle));
+                        InterlockedExchange(&g_shared->dispatch_guard_frame,
+                                            static_cast<LONG>(UINT32_MAX));
+                    }
+                }
             }
         }
         LeaveHook();
@@ -2734,7 +2271,7 @@ namespace
         {
             FreeLibraryAndExitThread(g_module, static_cast<DWORD>(ErrorCode::MappingMissing));
         }
-        SetRuntimeState(RuntimeState::Initializing, "正在验证 Isaac Sync V2/M4 运行环境");
+        SetRuntimeState(RuntimeState::Initializing, "正在验证 Isaac Sync V2/M5 运行环境");
         InterlockedExchange(&g_shared->compatibility_state,
                             static_cast<LONG>(CompatibilityState::Checking));
         InterlockedExchange(&g_shared->online_frame, static_cast<LONG>(UINT32_MAX));
@@ -2749,6 +2286,12 @@ namespace
                             static_cast<LONG>(DispatchGuardState::Idle));
         InterlockedExchange(&g_shared->last_dispatch_frame, static_cast<LONG>(UINT32_MAX));
         InterlockedExchange(&g_shared->last_dispatch_slot, static_cast<LONG>(UINT32_MAX));
+        g_shared->peer_count = 0;
+        g_shared->local_slot = UINT32_MAX;
+        g_shared->coordinator_slot = UINT32_MAX;
+        for (std::size_t slot = 0; slot < kMaximumPeerCount; ++slot)
+            InterlockedExchange(&g_shared->received_through_by_slot[slot],
+                                static_cast<LONG>(UINT32_MAX));
         g_main_module = GetModuleHandleW(nullptr);
         g_main_base = reinterpret_cast<std::uint8_t *>(g_main_module);
         g_shared->module_base = static_cast<std::uint32_t>(
@@ -2768,30 +2311,32 @@ namespace
             return 2;
         }
         std::memcpy(g_shared->build_hash, g_build_hash.data(), g_build_hash.size());
-        if (!ValidateCriticalSites())
+        if (!ValidateCriticalSites(g_main_base))
         {
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::CallsiteMismatch,
                              "加载失败：游戏版本或关键机器码不匹配");
             SetRuntimeState(RuntimeState::FailedPreActive, "关键 Hook 点验证失败");
             return 3;
         }
-        if (!ResolveLuaHelpers())
+        if (!g_lua_adapter.Resolve())
         {
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::LuaRuntimeUnavailable,
                              "加载失败：Lua5.3.3r exports 不完整");
             SetRuntimeState(RuntimeState::FailedPreActive, "Lua runtime 校验失败");
             return 4;
         }
-        if (!InstallIatPatch("SteamInternal_ContextInit", reinterpret_cast<void *>(&SteamContextInitHook),
-                             g_steam_context_patch, g_steam_context_init))
+        if (!InstallIatPatch(g_main_module, "SteamInternal_ContextInit",
+                             reinterpret_cast<void *>(&SteamContextInitHook), g_steam_context_patch,
+                             reinterpret_cast<void *volatile *>(&g_steam_context_init)))
         {
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::HookInstallFailed,
                              "加载失败：无法安装 Steam context observer");
             SetRuntimeState(RuntimeState::FailedPreActive, "Steam IAT Hook 安装失败");
             return 5;
         }
-        if (!InstallIatPatch("lua_pcallk", reinterpret_cast<void *>(&LuaPcallkHook),
-                             g_lua_pcall_patch, g_lua_pcallk) ||
+        if (!InstallIatPatch(g_main_module, "lua_pcallk", reinterpret_cast<void *>(&LuaPcallkHook),
+                             g_lua_pcall_patch,
+                             reinterpret_cast<void *volatile *>(&g_lua_pcallk)) ||
             !InstallFramePatch() ||
             !InstallDispatchPatch())
         {
@@ -2811,11 +2356,13 @@ namespace
         SetCompatibility(CompatibilityState::WaitingForSteam, ErrorCode::None,
                          "DORMANT：等待 Steam 联机环境与 Lua Register/Start");
         SetRuntimeState(RuntimeState::Dormant,
-                        "DORMANT：V2/M4 已加载，未启动 sidecar");
+                        "DORMANT：V2/M5 已加载，未启动 sidecar");
         return 0;
     }
 
-} // namespace
+} // namespace isaac_sync::v2::runtime
+
+using namespace isaac_sync::v2::runtime;
 
 extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
 {
@@ -2900,11 +2447,11 @@ extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
     InterlockedExchange(&g_unloading, 0);
     PublishEvent(IpcEventType::HookRestored,
                  "frame/dispatch call、Lua pcall IAT 与 Steam context IAT 已恢复");
-    PublishEvent(IpcEventType::SyncSummary, "V2/M4 session summary",
+    PublishEvent(IpcEventType::SyncSummary, "V2/M5 group session summary",
                  static_cast<std::uint64_t>(g_shared->records_sent),
                  static_cast<std::uint64_t>(g_shared->records_received));
-    PublishEvent(IpcEventType::Shutdown, "Isaac Sync V2/M4 已安全卸载");
-    SetRuntimeState(RuntimeState::Unloaded, "Isaac Sync V2/M4 已卸载");
+    PublishEvent(IpcEventType::Shutdown, "Isaac Sync V2/M5 已安全卸载");
+    SetRuntimeState(RuntimeState::Unloaded, "Isaac Sync V2/M5 已卸载");
     InterlockedExchange(&g_unloading, 1);
     g_session.reset();
     g_runtime_callbacks.reset();

@@ -38,7 +38,9 @@ struct DispatchExecutionResult {
 };
 
 DispatchExecutionResult ExecuteDeterministicDispatch(
-    std::uint32_t frame, const std::array<CustomFrameOpV1, 2>& operations,
+    std::uint32_t frame,
+    const std::array<CustomFrameOpV1, kMaximumPeerCount>& operations,
+    std::uint16_t peer_count,
     IHandlerInvoker& invoker, IOriginalDispatch& original,
     void* self, std::uint32_t argument);
 

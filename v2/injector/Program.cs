@@ -45,8 +45,11 @@ internal static class Program
             }
         }
         if (args.Length == 3 && args[0].Equals("--analyze-pair", StringComparison.OrdinalIgnoreCase))
-            return PairLogAnalyzer.Analyze(args[1], args[2], Console.Out);
-        Console.Error.WriteLine("用法：--self-test | --test-delay <pid> <ms> | --analyze-pair <hostA.jsonl> <hostB.jsonl>");
+            return GroupLogAnalyzer.Analyze(args[1..], Console.Out);
+        if (args.Length is >= 3 and <= 5 &&
+            args[0].Equals("--analyze-group", StringComparison.OrdinalIgnoreCase))
+            return GroupLogAnalyzer.Analyze(args[1..], Console.Out);
+        Console.Error.WriteLine("用法：--self-test | --test-delay <pid> <ms> | --analyze-group <log1> <log2> [log3] [log4] | --analyze-pair <logA> <logB>");
         return 2;
     }
 
