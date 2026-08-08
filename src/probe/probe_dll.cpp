@@ -24,10 +24,13 @@ constexpr std::uint32_t kSteamNetworkingContextRva = 0x85C51C;
 constexpr std::uint32_t kSteamNetworkingContextInitRva = 0x676090;
 constexpr std::uint32_t kNetworkBackendObjectRva = 0x879A58;
 constexpr std::uint32_t kSteamBackendVtableRva = 0x7A2440;
+constexpr std::uint32_t kEosBackendVtableRva = 0x7A2530;
 constexpr std::uint32_t kActiveBaselineFrames = 60;
 constexpr std::uint32_t kActiveBaselinePackets = 30;
 constexpr std::uint32_t kActivePostFrames = 60;
 constexpr std::uint32_t kActivePostPackets = 30;
+constexpr std::uint32_t kMaximumMappingPeers = 4;
+constexpr std::uint32_t kInvalidObservation = 0xFFFFFFFFu;
 
 constexpr std::array<std::uint8_t, 5> kFrameCallBytes{{0xE8, 0x96, 0x50, 0x00, 0x00}};
 constexpr std::array<std::uint8_t, 5> kDispatchCallBytes{{0xE8, 0x90, 0xC5, 0xFF, 0xFF}};
@@ -77,7 +80,8 @@ static_assert(sizeof(EosSendPacketOptionsV3) == 36, "unexpected EOS send options
 static_assert(sizeof(EosGetNextOptionsV2) == 12, "unexpected EOS get-next options layout");
 static_assert(sizeof(EosReceiveOptionsV2) == 16, "unexpected EOS receive options layout");
 
-using FrameUpdateFn = std::uint32_t(__thiscall*)(void*);
+// The target routine returns bool in x86 AL; the upper EAX bytes are undefined.
+using FrameUpdateFn = bool(__thiscall*)(void*);
 using DispatchFn = std::uint32_t(__thiscall*)(void*, std::uint32_t);
 using IdentityMatchFn = void*(__thiscall*)(void*, const std::uint32_t*);
 using EosSendFn = std::int32_t(__stdcall*)(void*, const EosSendPacketOptionsV3*);
@@ -98,6 +102,17 @@ using SteamSendFn = bool(__thiscall*)(void*, std::uint64_t, const void*, std::ui
 using SteamPacketAvailableFn = bool(__thiscall*)(void*, std::uint32_t*, int);
 using SteamReceiveFn = bool(__thiscall*)(void*, void*, std::uint32_t, std::uint32_t*,
                                         std::uint64_t*, int);
+using SteamGetHUserFn = std::int32_t(__cdecl*)();
+using SteamFindUserInterfaceFn = void*(__cdecl*)(std::int32_t, const char*);
+using SteamGetIdFn = std::uint64_t(__cdecl*)(void*);
+
+struct MappingRosterObservation {
+    std::array<std::uint64_t, kMaximumMappingPeers> steam_ids{};
+    std::array<std::uint32_t, kMaximumMappingPeers> canonical_slots{};
+    std::uint32_t peer_count = 0;
+    std::uint32_t local_slot = kInvalidObservation;
+    std::uint32_t roster_token = 0;
+};
 
 struct CallPatch {
     std::uint32_t rva;
@@ -177,11 +192,18 @@ bool g_active_sent_fin = false;
 bool g_active_received_fin = false;
 bool g_active_sent_fin_ack = false;
 bool g_active_received_fin_ack = false;
+std::uint64_t g_mapping_local_steam_id = 0;
+void* g_lifecycle_manager = nullptr;
+void* g_lifecycle_lua_state = nullptr;
+std::uint32_t g_lifecycle_manager_generation = 0;
+std::uint32_t g_lifecycle_lua_generation = 0;
+std::uint32_t g_lifecycle_last_frame = kInvalidObservation;
+std::uint32_t g_lifecycle_backend = kInvalidObservation;
 
 void EnterHook() { InterlockedIncrement(&g_active_hooks); }
 void LeaveHook() { InterlockedDecrement(&g_active_hooks); }
 
-extern "C" std::uint32_t __fastcall FrameUpdateHook(void* self, void* unused);
+extern "C" bool __fastcall FrameUpdateHook(void* self, void* unused);
 extern "C" std::uint32_t __fastcall DispatchHook(void* self, void* unused, std::uint32_t argument);
 extern "C" void* __fastcall IdentityMatchHook(void* self, void* unused, const std::uint32_t* key);
 std::int32_t __stdcall EosSendHook(void* handle, const EosSendPacketOptionsV3* options);
@@ -206,6 +228,9 @@ extern "C" bool __fastcall SteamReceiveHook(void* self, void* unused, void* data
                                             std::uint64_t* out_remote, int channel);
 void FailActive(ActiveFailure failure, const char* status);
 void MaybePassActive();
+void PublishLifecycleObservation(void* sync_manager, void* lua_state,
+                                 std::uint32_t source, std::uint32_t call_result = 0);
+void PublishMappingObservations(void* sync_manager, std::uint32_t phase);
 
 CallPatch g_call_patches[] = {
     {kFrameCallRva, kFrameCallBytes.data(), kFrameCallBytes.size(),
@@ -361,12 +386,19 @@ void SetStatus(ProbeState state, const char* text) {
     InterlockedExchange(&g_shared->state, static_cast<LONG>(state));
 }
 
+bool IsMappingMode() {
+    return g_shared && g_shared->mode == static_cast<std::uint32_t>(ProbeMode::Mapping);
+}
+
 bool ValidateCallSites() {
-    for (const auto& patch : g_call_patches) {
+    const std::size_t patch_count = IsMappingMode() ? 1u : std::size(g_call_patches);
+    for (std::size_t index = 0; index < patch_count; ++index) {
+        const auto& patch = g_call_patches[index];
         const auto* address = g_main_base + patch.rva;
         if (std::memcmp(address, patch.expected, patch.expected_size) != 0) return false;
     }
-    if (std::memcmp(g_main_base + kDispatchCallRva - 4, kDispatchFeature.data(),
+    if (!IsMappingMode() &&
+        std::memcmp(g_main_base + kDispatchCallRva - 4, kDispatchFeature.data(),
                     kDispatchFeature.size()) != 0) return false;
     return true;
 }
@@ -420,12 +452,16 @@ void* DecodeCallTarget(std::uint8_t* call) {
 bool InstallCallPatches() {
     if (!ValidateCallSites()) return false;
     g_frame_update = reinterpret_cast<FrameUpdateFn>(DecodeCallTarget(g_main_base + kFrameCallRva));
-    g_dispatch = reinterpret_cast<DispatchFn>(DecodeCallTarget(g_main_base + kDispatchCallRva));
-    g_identity_match = reinterpret_cast<IdentityMatchFn>(DecodeCallTarget(g_main_base + kIdentityCallRva));
+    if (!IsMappingMode()) {
+        g_dispatch = reinterpret_cast<DispatchFn>(DecodeCallTarget(g_main_base + kDispatchCallRva));
+        g_identity_match = reinterpret_cast<IdentityMatchFn>(DecodeCallTarget(g_main_base + kIdentityCallRva));
+    }
 
     auto threads = SuspendOtherThreads();
     bool success = true;
-    for (auto& patch : g_call_patches) {
+    const std::size_t patch_count = IsMappingMode() ? 1u : std::size(g_call_patches);
+    for (std::size_t index = 0; index < patch_count; ++index) {
+        auto& patch = g_call_patches[index];
         auto* call = g_main_base + patch.rva;
         patch.original_displacement = *reinterpret_cast<std::int32_t*>(call + 1);
         DWORD old_protection = 0;
@@ -513,6 +549,10 @@ void RestoreIatPatches() {
 }
 
 bool InstallIatPatches() {
+    if (IsMappingMode()) {
+        return InstallIatPatch(5, "lua_pcallk", reinterpret_cast<void*>(&LuaPcallkHook),
+                               reinterpret_cast<void**>(&g_lua_pcallk));
+    }
     bool success = true;
     success &= InstallIatPatch(0, "EOS_P2P_SendPacket", reinterpret_cast<void*>(&EosSendHook),
                                reinterpret_cast<void**>(&g_eos_send));
@@ -719,7 +759,10 @@ bool EnsureLuaMarkerRegistered(void* state) {
     if (success) {
         auto* event = BeginEvent(EventType::LuaMarkerRegistered);
         if (event) {
-            event->pointer0 = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(state));
+            if (!IsMappingMode()) {
+                event->pointer0 =
+                    static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(state));
+            }
             CommitEvent(event);
         }
     }
@@ -746,7 +789,10 @@ bool UnregisterLuaMarker(void* state) {
     if (success) {
         auto* event = BeginEvent(EventType::LuaMarkerUnregistered);
         if (event) {
-            event->pointer0 = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(state));
+            if (!IsMappingMode()) {
+                event->pointer0 =
+                    static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(state));
+            }
             CommitEvent(event);
         }
     }
@@ -1217,10 +1263,10 @@ void ActiveBeforeFrame() {
     }
 }
 
-void ActiveAfterFrame(std::uint32_t result) {
+void ActiveAfterFrame(bool result) {
     if (!IsActiveMode() || !g_shared) return;
     ActivePhase phase = CurrentActivePhase();
-    if (result != 0) {
+    if (result) {
         if (phase == ActivePhase::Discovering) {
             InterlockedIncrement(&g_shared->active.baseline_success_frames);
             MaybeMarkActiveReady();
@@ -1232,7 +1278,7 @@ void ActiveAfterFrame(std::uint32_t result) {
         }
     }
     phase = CurrentActivePhase();
-    if (result != 0 && phase == ActivePhase::Running &&
+    if (result && phase == ActivePhase::Running &&
         g_shared->active.pings_sent < static_cast<LONG>(g_shared->active.target_ping_count)) {
         const std::uint64_t nonce = static_cast<std::uint64_t>(g_shared->active.pings_sent) + 1;
         SendActivePacket(ActivePacketKind::Ping, nonce);
@@ -1374,6 +1420,254 @@ extern "C" bool __fastcall SteamReceiveHook(void* self, void*, void* data,
     return result;
 }
 
+std::uint32_t ReadBackendKind() {
+    __try {
+        void* object = *reinterpret_cast<void**>(g_main_base + kNetworkBackendObjectRva);
+        if (!object) return 0;
+        void** vtable = *reinterpret_cast<void***>(object);
+        if (vtable == reinterpret_cast<void**>(g_main_base + kSteamBackendVtableRva)) return 2;
+        if (vtable == reinterpret_cast<void**>(g_main_base + kEosBackendVtableRva)) return 3;
+        return 4;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kInvalidObservation;
+    }
+}
+
+void* ReadGlobalSyncManager() {
+    __try {
+        auto* manager = *reinterpret_cast<std::uint8_t**>(g_main_base + kManagerPointerRva);
+        return manager ? manager + kManagerSyncOffset : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+std::uint32_t ReadObservedFrame(void* sync_manager) {
+    if (!sync_manager) return kInvalidObservation;
+    __try {
+        return *reinterpret_cast<std::uint32_t*>(
+            static_cast<std::uint8_t*>(sync_manager) + 0x0C);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kInvalidObservation;
+    }
+}
+
+std::uint32_t ReadObservedDeviceCount(void* sync_manager) {
+    if (!sync_manager) return kInvalidObservation;
+    __try {
+        auto** first = *reinterpret_cast<void***>(sync_manager);
+        auto** last = *reinterpret_cast<void***>(static_cast<std::uint8_t*>(sync_manager) + 4);
+        auto** capacity = *reinterpret_cast<void***>(static_cast<std::uint8_t*>(sync_manager) + 8);
+        if (!first && !last) return 0;
+        if (!first || !last || last < first || !capacity || capacity < last || last - first > 32) {
+            return kInvalidObservation;
+        }
+        return static_cast<std::uint32_t>(last - first);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kInvalidObservation;
+    }
+}
+
+bool ResolveMappingLocalSteamId() {
+    if (g_mapping_local_steam_id) return true;
+    HMODULE steam_api = GetModuleHandleW(L"steam_api.dll");
+    if (!steam_api) return false;
+    const auto get_h_user = reinterpret_cast<SteamGetHUserFn>(
+        GetProcAddress(steam_api, "SteamAPI_GetHSteamUser"));
+    const auto find_interface = reinterpret_cast<SteamFindUserInterfaceFn>(
+        GetProcAddress(steam_api, "SteamInternal_FindOrCreateUserInterface"));
+    const auto get_id = reinterpret_cast<SteamGetIdFn>(
+        GetProcAddress(steam_api, "SteamAPI_ISteamUser_GetSteamID"));
+    if (!get_h_user || !find_interface || !get_id) return false;
+    const std::int32_t user = get_h_user();
+    if (!user) return false;
+    static constexpr const char* versions[] = {
+        "SteamUser023", "SteamUser022", "SteamUser021", "SteamUser020", "SteamUser019",
+    };
+    for (const char* version : versions) {
+        void* interface_pointer = find_interface(user, version);
+        if (!interface_pointer) continue;
+        const std::uint64_t value = get_id(interface_pointer);
+        if (value) {
+            g_mapping_local_steam_id = value;
+            return true;
+        }
+    }
+    return false;
+}
+
+enum class MappingRosterReadResult : std::uint32_t {
+    Ready = 0,
+    Waiting = 1,
+    Shape = 2,
+    Identity = 3,
+    Duplicate = 4,
+    LocalIdentity = 5,
+};
+
+MappingRosterReadResult ReadMappingRoster(void* sync_manager,
+                                          MappingRosterObservation& observation) {
+    observation = {};
+    observation.local_slot = kInvalidObservation;
+    if (!sync_manager) return MappingRosterReadResult::Waiting;
+    __try {
+        auto** first = *reinterpret_cast<void***>(sync_manager);
+        auto** last = *reinterpret_cast<void***>(static_cast<std::uint8_t*>(sync_manager) + 4);
+        auto** capacity = *reinterpret_cast<void***>(static_cast<std::uint8_t*>(sync_manager) + 8);
+        if (!first || !last || last < first || !capacity || capacity < last) {
+            return MappingRosterReadResult::Waiting;
+        }
+        const std::ptrdiff_t count = last - first;
+        if (count < 1 || count > static_cast<std::ptrdiff_t>(kMaximumMappingPeers)) {
+            return MappingRosterReadResult::Shape;
+        }
+        observation.peer_count = static_cast<std::uint32_t>(count);
+        for (std::ptrdiff_t index = 0; index < count; ++index) {
+            auto* device = static_cast<std::uint8_t*>(first[index]);
+            auto* identity = device ? *reinterpret_cast<std::uint8_t**>(device + 0x374) : nullptr;
+            if (!identity) return MappingRosterReadResult::Waiting;
+            const std::uint64_t id = *reinterpret_cast<std::uint64_t*>(identity + 8);
+            if (!id) return MappingRosterReadResult::Identity;
+            observation.steam_ids[static_cast<std::size_t>(index)] = id;
+        }
+        auto sorted = observation.steam_ids;
+        std::sort(sorted.begin(), sorted.begin() + count);
+        for (std::ptrdiff_t index = 1; index < count; ++index) {
+            if (sorted[static_cast<std::size_t>(index)] ==
+                sorted[static_cast<std::size_t>(index - 1)]) {
+                return MappingRosterReadResult::Duplicate;
+            }
+        }
+        for (std::ptrdiff_t index = 0; index < count; ++index) {
+            const auto found = std::lower_bound(sorted.begin(), sorted.begin() + count,
+                                                observation.steam_ids[static_cast<std::size_t>(index)]);
+            observation.canonical_slots[static_cast<std::size_t>(index)] =
+                static_cast<std::uint32_t>(found - sorted.begin());
+        }
+        std::array<std::uint8_t, 2 + kMaximumMappingPeers * sizeof(std::uint64_t)> encoded{};
+        const std::uint16_t encoded_count = static_cast<std::uint16_t>(count);
+        std::memcpy(encoded.data(), &encoded_count, sizeof(encoded_count));
+        std::memcpy(encoded.data() + sizeof(encoded_count), sorted.data(),
+                    static_cast<std::size_t>(count) * sizeof(std::uint64_t));
+        observation.roster_token = Crc32(encoded.data(), sizeof(encoded_count) +
+            static_cast<std::size_t>(count) * sizeof(std::uint64_t));
+
+        if (!ResolveMappingLocalSteamId()) return MappingRosterReadResult::LocalIdentity;
+        std::uint32_t local_matches = 0;
+        for (std::ptrdiff_t index = 0; index < count; ++index) {
+            if (observation.steam_ids[static_cast<std::size_t>(index)] ==
+                g_mapping_local_steam_id) {
+                observation.local_slot =
+                    observation.canonical_slots[static_cast<std::size_t>(index)];
+                ++local_matches;
+            }
+        }
+        return local_matches == 1 ? MappingRosterReadResult::Ready
+                                  : MappingRosterReadResult::LocalIdentity;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return MappingRosterReadResult::Waiting;
+    }
+}
+
+void PublishLifecycleObservation(void* sync_manager, void* lua_state,
+                                 std::uint32_t source, std::uint32_t call_result) {
+    if (!IsMappingMode()) return;
+    void* const global_manager = ReadGlobalSyncManager();
+    void* const observed_manager = sync_manager ? sync_manager : global_manager;
+    std::uint32_t flags = 0;
+    if (observed_manager) flags |= 1u << 0;
+    if (observed_manager != g_lifecycle_manager) {
+        g_lifecycle_manager = observed_manager;
+        ++g_lifecycle_manager_generation;
+        g_lifecycle_last_frame = kInvalidObservation;
+        flags |= 1u << 1;
+    }
+    if (lua_state && lua_state != g_lifecycle_lua_state) {
+        g_lifecycle_lua_state = lua_state;
+        ++g_lifecycle_lua_generation;
+        flags |= 1u << 5;
+    }
+    const std::uint32_t frame = ReadObservedFrame(observed_manager);
+    if (frame != kInvalidObservation) {
+        flags |= 1u << 2;
+        if (g_lifecycle_last_frame != kInvalidObservation && frame < g_lifecycle_last_frame) {
+            flags |= 1u << 3;
+        }
+        g_lifecycle_last_frame = frame;
+    }
+    const std::uint32_t backend = ReadBackendKind();
+    if (backend != g_lifecycle_backend) {
+        g_lifecycle_backend = backend;
+        flags |= 1u << 4;
+    }
+    if (sync_manager && global_manager && sync_manager == global_manager) flags |= 1u << 6;
+
+    auto* event = BeginEvent(EventType::LifecycleSignal);
+    if (!event) return;
+    event->online_frame = frame;
+    event->result = flags;
+    event->related_channel = source;
+    event->related_length = g_shared
+        ? static_cast<std::uint32_t>(InterlockedCompareExchange(&g_shared->diagnostic_stage, 0, 0))
+        : 0;
+    event->related_crc32 = call_result;
+    event->value0 = backend;
+    event->value1 = g_lifecycle_manager_generation;
+    event->value2 = ReadObservedDeviceCount(observed_manager);
+    event->value3 = g_lifecycle_lua_generation;
+    CommitEvent(event);
+}
+
+void PublishMappingObservations(void* sync_manager, std::uint32_t phase) {
+    if (!IsMappingMode()) return;
+    MappingRosterObservation observation{};
+    const MappingRosterReadResult status = ReadMappingRoster(sync_manager, observation);
+    const std::uint32_t stage = g_shared
+        ? static_cast<std::uint32_t>(InterlockedCompareExchange(&g_shared->diagnostic_stage, 0, 0))
+        : 0;
+    auto* roster_event = BeginEvent(EventType::MappingRoster);
+    if (roster_event) {
+        roster_event->result = static_cast<std::uint32_t>(status);
+        roster_event->related_length = stage;
+        roster_event->crc32 = observation.roster_token;
+        roster_event->value0 = observation.peer_count;
+        roster_event->value1 = observation.local_slot;
+        roster_event->value2 = g_lifecycle_manager_generation;
+        roster_event->value3 = phase;
+        CommitEvent(roster_event);
+    }
+    if (status != MappingRosterReadResult::Ready &&
+        status != MappingRosterReadResult::LocalIdentity) return;
+    __try {
+        auto** first = *reinterpret_cast<void***>(sync_manager);
+        for (std::uint32_t index = 0; index < observation.peer_count; ++index) {
+            auto* device = static_cast<std::uint8_t*>(first[index]);
+            if (!device) continue;
+            std::array<std::uint8_t, kDeviceInputStateSize> input{};
+            std::memcpy(input.data(), device + kDeviceInputStateOffset, input.size());
+            auto* event = BeginEvent(EventType::MappingDevice);
+            if (!event) continue;
+            event->result = phase;
+            event->related_length = stage;
+            event->crc32 = Crc32(input.data(), input.size());
+            event->value0 = index;
+            event->value1 = observation.canonical_slots[index];
+            event->value2 = observation.local_slot == observation.canonical_slots[index] ? 1u : 0u;
+            event->value3 = g_lifecycle_manager_generation;
+            CommitEvent(event);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        auto* event = BeginEvent(EventType::MappingRoster);
+        if (event) {
+            event->result = static_cast<std::uint32_t>(MappingRosterReadResult::Waiting);
+            event->related_length = stage;
+            event->value2 = g_lifecycle_manager_generation;
+            event->value3 = phase;
+            CommitEvent(event);
+        }
+    }
+}
+
 void PublishDeviceSnapshots(void* sync_manager, std::uint32_t phase, std::uint32_t rva) {
     __try {
         auto begin = sync_manager ? *reinterpret_cast<void***>(sync_manager) : nullptr;
@@ -1401,8 +1695,17 @@ void PublishDeviceSnapshots(void* sync_manager, std::uint32_t phase, std::uint32
     }
 }
 
-extern "C" std::uint32_t __fastcall FrameUpdateHook(void* self, void*) {
+extern "C" bool __fastcall FrameUpdateHook(void* self, void*) {
     EnterHook();
+    if (IsMappingMode()) {
+        PublishLifecycleObservation(self, nullptr, 1);
+        PublishMappingObservations(self, 0);
+        const bool mapping_result = g_frame_update(self);
+        PublishMappingObservations(self, 1);
+        PublishLifecycleObservation(self, nullptr, 2, mapping_result ? 1u : 0u);
+        LeaveHook();
+        return mapping_result;
+    }
     ActiveBeforeFrame();
     auto* enter = BeginEvent(EventType::FrameUpdateEnter, kFrameCallRva);
     if (enter) {
@@ -1420,10 +1723,10 @@ extern "C" std::uint32_t __fastcall FrameUpdateHook(void* self, void*) {
         CommitEvent(enter);
     }
     PublishDeviceSnapshots(self, 0, kFrameCallRva);
-    const std::uint32_t result = g_frame_update(self);
+    const bool result = g_frame_update(self);
     auto* exit = BeginEvent(EventType::FrameUpdateExit, kFrameCallRva);
     if (exit) {
-        exit->result = result;
+        exit->result = result ? 1u : 0u;
         exit->pointer0 = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(self));
         __try {
             exit->value0 = self ? *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(self) + 0x0C)
@@ -1668,6 +1971,13 @@ int __cdecl LuaPcallkHook(void* state, int nargs, int nresults, int errfunc,
     } else {
         EnsureLuaMarkerRegistered(state);
     }
+    if (IsMappingMode()) {
+        PublishLifecycleObservation(nullptr, state, 3);
+        const int mapping_result =
+            g_lua_pcallk(state, nargs, nresults, errfunc, context, continuation);
+        LeaveHook();
+        return mapping_result;
+    }
     auto* event = BeginEvent(EventType::LuaPcall, AddressRva(_ReturnAddress()));
     LONG64 pcall_sequence = 0;
     if (event) {
@@ -1695,6 +2005,41 @@ int __cdecl LuaPcallkHook(void* state, int nargs, int nresults, int errfunc,
 
 int __cdecl LuaSimulationMarker(void* state) {
     EnterHook();
+    if (IsMappingMode()) {
+        auto* event = BeginEvent(EventType::MappingLuaPlayer);
+        if (event) {
+            event->online_frame = ReadObservedFrame(ReadGlobalSyncManager());
+            event->related_length = g_shared
+                ? static_cast<std::uint32_t>(InterlockedCompareExchange(
+                      &g_shared->diagnostic_stage, 0, 0))
+                : 0;
+            event->value3 = g_lifecycle_lua_generation;
+            __try {
+                int valid = 0;
+                const std::uint32_t kind = static_cast<std::uint32_t>(
+                    g_lua_tointegerx(state, 1, &valid));
+                if (!valid || kind < 1 || kind > 3) event->result |= 1u << 31;
+                event->result |= kind;
+                valid = 0;
+                event->value0 = static_cast<std::uint32_t>(
+                    g_lua_tointegerx(state, 2, &valid));
+                if (!valid) event->result |= 1u << 30;
+                valid = 0;
+                event->value1 = static_cast<std::uint32_t>(
+                    g_lua_tointegerx(state, 3, &valid));
+                if (!valid) event->result |= 1u << 29;
+                valid = 0;
+                event->value2 = static_cast<std::uint32_t>(
+                    g_lua_tointegerx(state, 4, &valid));
+                if (!valid) event->result |= 1u << 28;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                event->result = 0xFFFFFFFFu;
+            }
+            CommitEvent(event);
+        }
+        LeaveHook();
+        return 0;
+    }
     auto* event = BeginEvent(EventType::LuaSimulationMarker);
     if (event) {
         event->pointer0 = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(state));
@@ -1751,8 +2096,14 @@ DWORD WINAPI InitializeProbe(void*) {
     g_main_base = reinterpret_cast<std::uint8_t*>(g_main_module);
     g_shared->module_base = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(g_main_base));
     if (g_shared->mode != static_cast<std::uint32_t>(ProbeMode::Passive) &&
-        g_shared->mode != static_cast<std::uint32_t>(ProbeMode::Active)) {
+        g_shared->mode != static_cast<std::uint32_t>(ProbeMode::Active) &&
+        g_shared->mode != static_cast<std::uint32_t>(ProbeMode::Mapping)) {
         SetStatus(ProbeState::ActiveUnavailable, "unknown probe mode");
+        return 2;
+    }
+    if (IsMappingMode() && GetModuleHandleW(L"IsaacSyncV2.Native.dll")) {
+        SetStatus(ProbeState::ActiveUnavailable,
+                  "mapping diagnostics refuses to coexist with IsaacSyncV2.Native.dll");
         return 2;
     }
     if (IsActiveMode()) {
@@ -1782,27 +2133,31 @@ DWORD WINAPI InitializeProbe(void*) {
         SetStatus(ProbeState::VersionMismatch, "current isaac-ng.exe does not match required call-site features");
         return 3;
     }
-    ResolveEosHelpers();
-    if (!g_puid_to_string) {
-        PublishSimple(EventType::HookFailure);
-        SetStatus(ProbeState::HookFailure, "EOS_ProductUserId_ToString export was not found");
-        return 4;
+    if (!IsMappingMode()) {
+        ResolveEosHelpers();
+        if (!g_puid_to_string) {
+            PublishSimple(EventType::HookFailure);
+            SetStatus(ProbeState::HookFailure, "EOS_ProductUserId_ToString export was not found");
+            return 4;
+        }
     }
     if (!ResolveLuaHelpers()) {
         PublishSimple(EventType::HookFailure);
         SetStatus(ProbeState::HookFailure, "required Lua 5.3 marker exports were not found");
         return 5;
     }
-    g_lua_pcall_sequence_tls = TlsAlloc();
-    if (g_lua_pcall_sequence_tls == TLS_OUT_OF_INDEXES) {
-        PublishSimple(EventType::HookFailure);
-        SetStatus(ProbeState::HookFailure, "failed to allocate Lua pcall correlation TLS");
-        return 6;
+    if (!IsMappingMode()) {
+        g_lua_pcall_sequence_tls = TlsAlloc();
+        if (g_lua_pcall_sequence_tls == TLS_OUT_OF_INDEXES) {
+            PublishSimple(EventType::HookFailure);
+            SetStatus(ProbeState::HookFailure, "failed to allocate Lua pcall correlation TLS");
+            return 6;
+        }
     }
     if (!InstallIatPatches()) {
         RestoreSteamVtablePatches();
         RestoreIatPatches();
-        TlsFree(g_lua_pcall_sequence_tls);
+        if (g_lua_pcall_sequence_tls != TLS_OUT_OF_INDEXES) TlsFree(g_lua_pcall_sequence_tls);
         g_lua_pcall_sequence_tls = TLS_OUT_OF_INDEXES;
         PublishSimple(EventType::HookFailure);
         SetStatus(ProbeState::HookFailure, "one or more EOS/Steam/Lua IAT entries were not found");
@@ -1812,7 +2167,7 @@ DWORD WINAPI InitializeProbe(void*) {
         RestoreCallPatches();
         RestoreIatPatches();
         RestoreSteamVtablePatches();
-        TlsFree(g_lua_pcall_sequence_tls);
+        if (g_lua_pcall_sequence_tls != TLS_OUT_OF_INDEXES) TlsFree(g_lua_pcall_sequence_tls);
         g_lua_pcall_sequence_tls = TLS_OUT_OF_INDEXES;
         PublishSimple(EventType::HookFailure);
         SetStatus(ProbeState::HookFailure, "failed to redirect one or more verified call sites");
@@ -1820,7 +2175,8 @@ DWORD WINAPI InitializeProbe(void*) {
     }
     SetStatus(ProbeState::Running,
               IsActiveMode() ? "active probe discovering one Steam peer (DISARMED)"
-                             : "passive probe running");
+              : IsMappingMode() ? "M5-fixed mapping/lifecycle diagnostics running"
+                                : "passive probe running");
     PublishProbeStarted();
     return 0;
 }

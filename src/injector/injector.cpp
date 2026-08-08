@@ -26,14 +26,19 @@ using namespace isaac_probe;
 
 namespace {
 
+constexpr std::uint32_t kInvalidObservation = 0xFFFFFFFFu;
+
 enum class Action {
     Run,
     Unload,
     Status,
     Arm,
     Disarm,
+    MarkStage,
     NewSession,
     AnalyzePair,
+    AnalyzeM5FixedMapping,
+    AnalyzeM5FixedPrereqs,
     SelfTest,
 };
 
@@ -50,6 +55,8 @@ struct Options {
     std::uint32_t ping_count = kDefaultActivePingCount;
     std::filesystem::path analyze_a;
     std::filesystem::path analyze_b;
+    std::vector<std::filesystem::path> analyze_paths;
+    DiagnosticStage diagnostic_stage = DiagnosticStage::Unspecified;
     unsigned duration_seconds = 30;
     bool keep_loaded = false;
 };
@@ -198,6 +205,14 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options) {
             const wchar_t* value = require_value(L"--disarm");
             if (!value || !ParseUnsigned(value, options.pid) ||
                 !SetAction(options, Action::Disarm)) return false;
+        } else if (argument == L"--mark-stage") {
+            const wchar_t* pid = require_value(L"--mark-stage");
+            const wchar_t* stage = require_value(L"--mark-stage");
+            DWORD parsed_stage = 0;
+            if (!pid || !stage || !ParseUnsigned(pid, options.pid) ||
+                !ParseUnsigned(stage, parsed_stage) || parsed_stage > 7 ||
+                !SetAction(options, Action::MarkStage)) return false;
+            options.diagnostic_stage = static_cast<DiagnosticStage>(parsed_stage);
         } else if (argument == L"--new-session") {
             if (!SetAction(options, Action::NewSession)) return false;
         } else if (argument == L"--analyze-pair") {
@@ -207,6 +222,20 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options) {
             if (!second || !SetAction(options, Action::AnalyzePair)) return false;
             options.analyze_a = first;
             options.analyze_b = second;
+        } else if (argument == L"--analyze-m5-fixed-prereqs") {
+            if (!SetAction(options, Action::AnalyzeM5FixedPrereqs)) return false;
+            while (i + 1 < argc && options.analyze_paths.size() < 4) {
+                const std::wstring candidate = argv[i + 1];
+                if (candidate.rfind(L"--", 0) == 0) break;
+                options.analyze_paths.emplace_back(argv[++i]);
+            }
+        } else if (argument == L"--analyze-m5-fixed-mapping") {
+            if (!SetAction(options, Action::AnalyzeM5FixedMapping)) return false;
+            while (i + 1 < argc && options.analyze_paths.size() < 4) {
+                const std::wstring candidate = argv[i + 1];
+                if (candidate.rfind(L"--", 0) == 0) break;
+                options.analyze_paths.emplace_back(argv[++i]);
+            }
         } else if (argument == L"--dll") {
             const wchar_t* value = require_value(L"--dll");
             if (!value) return false;
@@ -220,6 +249,7 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options) {
             if (!value) return false;
             if (std::wstring(value) == L"passive") options.mode = ProbeMode::Passive;
             else if (std::wstring(value) == L"active") options.mode = ProbeMode::Active;
+            else if (std::wstring(value) == L"mapping") options.mode = ProbeMode::Mapping;
             else return false;
         } else if (argument == L"--peer") {
             const wchar_t* value = require_value(L"--peer");
@@ -254,6 +284,10 @@ bool ParseOptions(int argc, wchar_t** argv, Options& options) {
     if (options.action == Action::NewSession || options.action == Action::SelfTest) return true;
     if (options.action == Action::AnalyzePair) return options.has_session &&
         !options.analyze_a.empty() && !options.analyze_b.empty();
+    if (options.action == Action::AnalyzeM5FixedMapping ||
+        options.action == Action::AnalyzeM5FixedPrereqs) {
+        return options.analyze_paths.size() >= 2 && options.analyze_paths.size() <= 4;
+    }
     if (!options.pid) return false;
     if ((options.action == Action::Arm || options.action == Action::Disarm) &&
         !options.has_session) return false;
@@ -455,7 +489,24 @@ int ControlExisting(const Options& options) {
     }
     int result = 0;
     if (options.action == Action::Status) {
-        PrintActiveStatus(*shared);
+        if (shared->mode == static_cast<std::uint32_t>(ProbeMode::Active)) {
+            PrintActiveStatus(*shared);
+        } else {
+            const auto stage = static_cast<DiagnosticStage>(
+                InterlockedCompareExchange(&shared->diagnostic_stage, 0, 0));
+            std::cout << "probe=" << shared->status << " mode=" << shared->mode
+                      << " stage=" << DiagnosticStageName(stage) << "\n";
+        }
+    } else if (options.action == Action::MarkStage) {
+        if (shared->mode != static_cast<std::uint32_t>(ProbeMode::Mapping)) {
+            std::wcerr << L"stage markers require a mapping diagnostics probe\n";
+            result = 14;
+        } else {
+            InterlockedExchange(&shared->diagnostic_stage,
+                                static_cast<LONG>(options.diagnostic_stage));
+            std::cout << "diagnostic stage="
+                      << DiagnosticStageName(options.diagnostic_stage) << "\n";
+        }
     } else {
         if (shared->mode != static_cast<std::uint32_t>(ProbeMode::Active) ||
             !options.has_session ||
@@ -509,10 +560,19 @@ struct ParsedEvent {
     std::uint32_t reliability = 0;
     std::uint32_t length = 0;
     std::uint32_t crc32 = 0;
+    std::uint32_t related_crc32 = 0;
+    std::uint32_t related_channel = 0;
+    std::uint32_t related_length = 0;
     std::uint32_t value0 = 0;
     std::uint32_t value1 = 0;
     std::uint32_t value2 = 0;
     std::uint32_t value3 = 0;
+    std::uint32_t pointer0 = 0;
+    std::uint32_t pointer1 = 0;
+    std::uint32_t pointer2 = 0;
+    std::string peer_a;
+    std::string peer_b;
+    std::string socket_name;
     std::string prefix;
 };
 
@@ -564,6 +624,12 @@ bool ParseLogEvent(const std::string& line, ParsedEvent& event) {
     event.length = static_cast<std::uint32_t>(value);
     if (!JsonUnsignedField(line, "crc32", value)) return false;
     event.crc32 = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "relatedCrc32", value)) return false;
+    event.related_crc32 = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "relatedChannel", value)) return false;
+    event.related_channel = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "relatedLength", value)) return false;
+    event.related_length = static_cast<std::uint32_t>(value);
     if (!JsonUnsignedField(line, "value0", value)) return false;
     event.value0 = static_cast<std::uint32_t>(value);
     if (!JsonUnsignedField(line, "value1", value)) return false;
@@ -572,7 +638,16 @@ bool ParseLogEvent(const std::string& line, ParsedEvent& event) {
     event.value2 = static_cast<std::uint32_t>(value);
     if (!JsonUnsignedField(line, "value3", value)) return false;
     event.value3 = static_cast<std::uint32_t>(value);
-    return JsonStringField(line, "prefix", event.prefix);
+    if (!JsonUnsignedField(line, "pointer0", value)) return false;
+    event.pointer0 = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "pointer1", value)) return false;
+    event.pointer1 = static_cast<std::uint32_t>(value);
+    if (!JsonUnsignedField(line, "pointer2", value)) return false;
+    event.pointer2 = static_cast<std::uint32_t>(value);
+    return JsonStringField(line, "peerA", event.peer_a) &&
+           JsonStringField(line, "peerB", event.peer_b) &&
+           JsonStringField(line, "socket", event.socket_name) &&
+           JsonStringField(line, "prefix", event.prefix);
 }
 
 bool DecodeHex(const std::string& text, std::vector<std::uint8_t>& bytes) {
@@ -825,17 +900,619 @@ int AnalyzePair(const Options& options) {
     return 0;
 }
 
+struct PrereqHostAnalysis {
+    std::uint32_t peer_count = 0;
+    std::uint32_t local_slot = kInvalidObservation;
+    std::uint32_t roster_token = 0;
+    std::array<std::uint32_t, 4> candidate_player_by_slot{{
+        kInvalidObservation, kInvalidObservation, kInvalidObservation, kInvalidObservation,
+    }};
+    std::array<std::uint32_t, 4> observed_player_by_slot{{
+        kInvalidObservation, kInvalidObservation, kInvalidObservation, kInvalidObservation,
+    }};
+    std::array<std::uint32_t, 4> new_game_player_by_slot{{
+        kInvalidObservation, kInvalidObservation, kInvalidObservation, kInvalidObservation,
+    }};
+    std::array<std::uint32_t, 4> correlation_votes{};
+    std::uint32_t stable_first_frame = kInvalidObservation;
+    std::uint32_t stable_last_frame = 0;
+    std::uint32_t clear_signal_mask = 0;
+};
+
+using DeviceFrameMap = std::map<std::uint32_t, std::map<std::uint32_t, std::uint32_t>>;
+using PlayerFrameMap = std::map<std::uint32_t,
+                                std::map<std::uint32_t, std::pair<std::int32_t, std::int32_t>>>;
+
+bool IsMovementZero(const std::pair<std::int32_t, std::int32_t>& movement) {
+    return movement.first == 0 && movement.second == 0;
+}
+
+bool IsPrereqStage(std::uint32_t value) {
+    return value >= static_cast<std::uint32_t>(DiagnosticStage::SinglePlayer) &&
+           value <= static_cast<std::uint32_t>(DiagnosticStage::NewOnlineGame);
+}
+
+bool AnalyzePrereqHost(const std::vector<ParsedEvent>& events,
+                       PrereqHostAnalysis& analysis, std::string& error,
+                       bool require_lifecycle) {
+    DeviceFrameMap device_frames;
+    PlayerFrameMap player_frames;
+    std::array<bool, 4> player_identity_seen{};
+    std::array<bool, 4> new_game_player_identity_seen{};
+    std::array<bool, 8> stage_seen{};
+    std::array<std::uint64_t, 8> first_stage_sequence{};
+    first_stage_sequence.fill((std::numeric_limits<std::uint64_t>::max)());
+    std::array<std::vector<const ParsedEvent*>, 8> lifecycle_by_stage;
+    bool new_game_roster_seen = false;
+    bool new_game_started_seen = false;
+    bool game_exit_seen = false;
+    std::uint64_t new_game_roster_sequence = 0;
+    std::uint64_t new_game_started_sequence = 0;
+    std::uint64_t game_exit_sequence = 0;
+
+    for (const ParsedEvent& event : events) {
+        if (event.pointer0 || event.pointer1 || event.pointer2 ||
+            !event.peer_a.empty() || !event.peer_b.empty() ||
+            !event.socket_name.empty() || !event.prefix.empty()) {
+            error = "mapping diagnostics exposed an identity, address, or packet prefix at sequence " +
+                    std::to_string(event.sequence);
+            return false;
+        }
+        if (event.channel == kCustomChannel) {
+            error = "mapping diagnostics used reserved channel 0xFD at sequence " +
+                    std::to_string(event.sequence);
+            return false;
+        }
+        if (event.type == "steam_send" || event.type == "steam_receive" ||
+            event.type == "steam_packet_available" || event.type == "eos_send" ||
+            event.type == "eos_receive" || event.type == "sidecar_send" ||
+            event.type == "sidecar_receive" || event.type == "sidecar_reject") {
+            error = "mapping diagnostics emitted a network event at sequence " +
+                    std::to_string(event.sequence);
+            return false;
+        }
+        if (event.type == "lifecycle_signal") {
+            if (!IsPrereqStage(event.related_length)) continue;
+            stage_seen[event.related_length] = true;
+            first_stage_sequence[event.related_length] = (std::min)(
+                first_stage_sequence[event.related_length], event.sequence);
+            lifecycle_by_stage[event.related_length].push_back(&event);
+            continue;
+        }
+        if (event.type == "mapping_roster") {
+            const bool stable = event.related_length ==
+                static_cast<std::uint32_t>(DiagnosticStage::OnlineRosterStable);
+            const bool new_game = event.related_length ==
+                static_cast<std::uint32_t>(DiagnosticStage::NewOnlineGame);
+            if ((!stable && !new_game) || event.result != 0 || event.value3 != 1) {
+                continue;
+            }
+            if (event.value0 < 2 || event.value0 > 4 || event.value1 >= event.value0 ||
+                event.crc32 == 0) {
+                error = "invalid stable mapping roster at sequence " +
+                        std::to_string(event.sequence);
+                return false;
+            }
+            if (stable && !analysis.peer_count) {
+                analysis.peer_count = event.value0;
+                analysis.local_slot = event.value1;
+                analysis.roster_token = event.crc32;
+            } else if (!analysis.peer_count || analysis.peer_count != event.value0 ||
+                       analysis.local_slot != event.value1 ||
+                       analysis.roster_token != event.crc32) {
+                error = "stable/new-game roster or local slot was inconsistent";
+                return false;
+            }
+            if (stable) {
+                analysis.stable_first_frame = (std::min)(analysis.stable_first_frame,
+                                                          event.online_frame);
+                analysis.stable_last_frame = (std::max)(analysis.stable_last_frame,
+                                                         event.online_frame);
+            } else {
+                new_game_roster_seen = true;
+                new_game_roster_sequence = (std::max)(new_game_roster_sequence,
+                                                       event.sequence);
+            }
+            continue;
+        }
+        if (event.type == "mapping_device") {
+            const bool stable = event.related_length ==
+                static_cast<std::uint32_t>(DiagnosticStage::OnlineRosterStable);
+            const bool new_game = event.related_length ==
+                static_cast<std::uint32_t>(DiagnosticStage::NewOnlineGame);
+            if ((!stable && !new_game) || event.result != 1 ||
+                event.value0 >= 4 || event.value1 >= 4) {
+                continue;
+            }
+            auto& mapping = stable ? analysis.candidate_player_by_slot
+                                   : analysis.new_game_player_by_slot;
+            std::uint32_t& candidate = mapping[event.value1];
+            if (candidate == kInvalidObservation) candidate = event.value0;
+            else if (candidate != event.value0) {
+                error = "candidate device order changed within one game for slot " +
+                        std::to_string(event.value1);
+                return false;
+            }
+            if (stable) device_frames[event.online_frame][event.value1] = event.crc32;
+            continue;
+        }
+        if (event.type == "mapping_lua_player") {
+            const bool stable = event.related_length ==
+                static_cast<std::uint32_t>(DiagnosticStage::OnlineRosterStable);
+            const bool return_menu = event.related_length ==
+                static_cast<std::uint32_t>(DiagnosticStage::ReturnMenu);
+            const bool new_game = event.related_length ==
+                static_cast<std::uint32_t>(DiagnosticStage::NewOnlineGame);
+            if ((!stable && !return_menu && !new_game) ||
+                (event.result & 0xF0000000u) != 0) {
+                continue;
+            }
+            const std::uint32_t kind = event.result & 0xFFu;
+            const std::uint32_t player_index = event.value0;
+            if (player_index >= 4) {
+                error = "Lua marker reported player index outside 0..3";
+                return false;
+            }
+            if (kind == 3 && return_menu && player_index == 2) {
+                game_exit_seen = true;
+                game_exit_sequence = event.sequence;
+            } else if (kind == 1 && (stable || new_game)) {
+                (stable ? player_identity_seen : new_game_player_identity_seen)[player_index] = true;
+            } else if (kind == 2 && stable) {
+                player_frames[event.online_frame][player_index] = {
+                    static_cast<std::int32_t>(event.value1),
+                    static_cast<std::int32_t>(event.value2),
+                };
+            } else if (kind == 3 && new_game && player_index == 1) {
+                new_game_started_seen = true;
+                new_game_started_sequence = event.sequence;
+            }
+        }
+    }
+
+    if (analysis.peer_count < 2 || analysis.peer_count > 4 ||
+        analysis.stable_first_frame == kInvalidObservation ||
+        analysis.stable_last_frame - analysis.stable_first_frame < 3000) {
+        error = "stable mapping window did not cover at least 3000 online frames";
+        return false;
+    }
+    if (require_lifecycle) {
+        for (std::uint32_t stage = 1; stage <= 7; ++stage) {
+            if (!stage_seen[stage]) {
+                error = "missing lifecycle stage " + std::to_string(stage);
+                return false;
+            }
+            if (stage > 1 && first_stage_sequence[stage] <= first_stage_sequence[stage - 1]) {
+                error = "lifecycle stages were not observed in strict order";
+                return false;
+            }
+        }
+        if (!new_game_roster_seen || !new_game_started_seen ||
+            new_game_roster_sequence <= new_game_started_sequence) {
+            error = "new game did not publish a fresh mapping after MC_POST_GAME_STARTED";
+            return false;
+        }
+    }
+    std::set<std::uint32_t> new_game_players;
+    for (std::uint32_t slot = 0; slot < analysis.peer_count; ++slot) {
+        if (analysis.candidate_player_by_slot[slot] >= analysis.peer_count ||
+            !player_identity_seen[slot]) {
+            error = "incomplete candidate mapping or Lua player identity samples";
+            return false;
+        }
+        if (require_lifecycle &&
+            (analysis.new_game_player_by_slot[slot] >= analysis.peer_count ||
+             !new_game_player_identity_seen[slot] ||
+             !new_game_players.insert(analysis.new_game_player_by_slot[slot]).second)) {
+            error = "new-game mapping was not rediscovered as a complete bijection";
+            return false;
+        }
+    }
+
+    std::array<std::vector<std::pair<std::uint32_t, std::uint32_t>>, 4> device_changes;
+    std::array<std::uint32_t, 4> previous_crc{};
+    std::array<bool, 4> has_previous_crc{};
+    for (const auto& [frame, slots] : device_frames) {
+        for (const auto& [slot, crc] : slots) {
+            if (slot >= analysis.peer_count) continue;
+            if (has_previous_crc[slot] && previous_crc[slot] != crc) {
+                device_changes[slot].push_back({frame, crc});
+            }
+            previous_crc[slot] = crc;
+            has_previous_crc[slot] = true;
+        }
+    }
+
+    auto correlate_pulse = [&](std::uint32_t player, std::uint32_t onset_frame) {
+        std::set<std::uint32_t> changed_slots;
+        for (std::uint32_t slot = 0; slot < analysis.peer_count; ++slot) {
+            for (const auto& [change_frame, ignored] : device_changes[slot]) {
+                (void)ignored;
+                const std::uint32_t distance = change_frame > onset_frame
+                    ? change_frame - onset_frame : onset_frame - change_frame;
+                if (distance <= 2) changed_slots.insert(slot);
+            }
+        }
+        if (changed_slots.size() != 1) {
+            error = "a 120-frame input pulse did not correlate to exactly one device slot";
+            return false;
+        }
+        const std::uint32_t slot = *changed_slots.begin();
+        std::uint32_t& observed = analysis.observed_player_by_slot[slot];
+        if (observed == kInvalidObservation) observed = player;
+        else if (observed != player) {
+            error = "input correlation assigned one slot to multiple players";
+            return false;
+        }
+        ++analysis.correlation_votes[slot];
+        return true;
+    };
+
+    for (std::uint32_t player = 0; player < analysis.peer_count; ++player) {
+        bool has_previous = false;
+        bool previous_zero = false;
+        std::uint32_t previous_frame = 0;
+        bool in_pulse = false;
+        std::uint32_t onset_frame = 0;
+        std::uint32_t last_pulse_frame = 0;
+        std::uint32_t pulse_samples = 0;
+        for (const auto& [frame, players] : player_frames) {
+            const auto current = players.find(player);
+            if (current == players.end()) {
+                in_pulse = false;
+                has_previous = false;
+                continue;
+            }
+            const bool current_zero = IsMovementZero(current->second);
+            bool exclusive = !current_zero;
+            for (std::uint32_t other = 0; other < analysis.peer_count && exclusive; ++other) {
+                if (other == player) continue;
+                const auto other_sample = players.find(other);
+                exclusive = other_sample != players.end() &&
+                            IsMovementZero(other_sample->second);
+            }
+
+            if (!in_pulse && has_previous && previous_zero && exclusive &&
+                frame == previous_frame + 1) {
+                in_pulse = true;
+                onset_frame = frame;
+                last_pulse_frame = frame;
+                pulse_samples = 1;
+            } else if (in_pulse) {
+                if (exclusive && frame == last_pulse_frame + 1) {
+                    last_pulse_frame = frame;
+                    ++pulse_samples;
+                } else {
+                    const bool clean_release = current_zero &&
+                                               frame == last_pulse_frame + 1;
+                    if (clean_release && pulse_samples >= 120 &&
+                        !correlate_pulse(player, onset_frame)) {
+                        return false;
+                    }
+                    in_pulse = false;
+                }
+            }
+            previous_zero = current_zero;
+            previous_frame = frame;
+            has_previous = true;
+        }
+    }
+
+    std::set<std::uint32_t> observed_players;
+    for (std::uint32_t slot = 0; slot < analysis.peer_count; ++slot) {
+        if (analysis.correlation_votes[slot] < 2 ||
+            analysis.observed_player_by_slot[slot] >= analysis.peer_count ||
+            analysis.observed_player_by_slot[slot] !=
+                analysis.candidate_player_by_slot[slot]) {
+            error = "slot " + std::to_string(slot) +
+                    " lacks two exclusive 120-frame pulses matching the candidate player index";
+            return false;
+        }
+        if (!observed_players.insert(analysis.observed_player_by_slot[slot]).second) {
+            error = "observed slot-to-player mapping is not a bijection";
+            return false;
+        }
+    }
+
+    if (!require_lifecycle) return true;
+
+    const auto is_online_source = [](const ParsedEvent& event,
+                                     std::uint32_t maximum_devices) {
+        return event.related_channel == 3 && event.value0 == 2 &&
+               (event.result & (1u << 0)) != 0 &&
+               (event.result & (1u << 2)) != 0 &&
+               event.value2 <= maximum_devices;
+    };
+    const auto has_online_source = [&is_online_source](
+        const std::vector<const ParsedEvent*>& values, std::uint32_t maximum_devices) {
+        return std::any_of(values.begin(), values.end(),
+            [&is_online_source, maximum_devices](const ParsedEvent* event) {
+                return is_online_source(*event, maximum_devices);
+            });
+    };
+    if (has_online_source(lifecycle_by_stage[1], 4) ||
+        !has_online_source(lifecycle_by_stage[2], 1) ||
+        !has_online_source(lifecycle_by_stage[3], 4) ||
+        !has_online_source(lifecycle_by_stage[5], 4) ||
+        !has_online_source(lifecycle_by_stage[7], 4)) {
+        error = "Steam manager/frame start signal did not separate single-player and online stages";
+        return false;
+    }
+
+    const auto first_lua_signal = [](const std::vector<const ParsedEvent*>& values)
+        -> const ParsedEvent* {
+        const auto found = std::find_if(values.begin(), values.end(), [](const ParsedEvent* event) {
+            return event->related_channel == 3;
+        });
+        return found == values.end() ? nullptr : *found;
+    };
+    const ParsedEvent* single = first_lua_signal(lifecycle_by_stage[1]);
+    const auto menu_found = std::find_if(
+        lifecycle_by_stage[6].begin(), lifecycle_by_stage[6].end(),
+        [game_exit_sequence](const ParsedEvent* event) {
+            return event->related_channel == 3 && event->sequence > game_exit_sequence;
+        });
+    const ParsedEvent* menu = menu_found == lifecycle_by_stage[6].end()
+        ? nullptr : *menu_found;
+    const ParsedEvent* disconnected = first_lua_signal(lifecycle_by_stage[4]);
+    if (!single || !disconnected || !game_exit_seen || !menu) {
+        error = "single-player/disconnect samples or the first post-exit Lua callback are missing";
+        return false;
+    }
+    if (is_online_source(*single, 4) || is_online_source(*menu, 4)) {
+        error = "online start signal remained true in single-player or at the first menu callback";
+        return false;
+    }
+    const auto signal_present = [](const ParsedEvent& event, std::uint32_t signal) {
+        switch (signal) {
+        case 1u << 0: return (event.result & (1u << 0)) == 0; // manager absent
+        case 1u << 1: return event.value0 != 2;                // backend not Steam
+        case 1u << 2: return (event.result & (1u << 1)) != 0; // manager changed
+        case 1u << 3: return (event.result & (1u << 3)) != 0; // frame rollback
+        default: return false;
+        }
+    };
+    for (std::uint32_t signal = 1; signal <= (1u << 3); signal <<= 1) {
+        if (!signal_present(*menu, signal)) continue;
+        bool seen_while_sticky = false;
+        for (std::uint32_t stage = 2; stage <= 5 && !seen_while_sticky; ++stage) {
+            seen_while_sticky = std::any_of(
+                lifecycle_by_stage[stage].begin(), lifecycle_by_stage[stage].end(),
+                [signal, &signal_present](const ParsedEvent* event) {
+                    return event->related_channel == 3 && signal_present(*event, signal);
+                });
+        }
+        if (!seen_while_sticky) analysis.clear_signal_mask |= signal;
+    }
+    if (!analysis.clear_signal_mask) {
+        error = "no native clear signal is unique to the first return-menu Lua callback";
+        return false;
+    }
+    return true;
+}
+
+bool PrereqGroupCorresponds(const std::vector<PrereqHostAnalysis>& hosts,
+                            std::string& error, std::uint32_t& clear_signal_mask,
+                            bool require_lifecycle) {
+    if (hosts.size() < 2 || hosts.size() > 4) {
+        error = "prerequisite analysis requires 2..4 logs";
+        return false;
+    }
+    const std::uint32_t peer_count = hosts.front().peer_count;
+    if (peer_count != hosts.size()) {
+        error = "log count does not match the observed stable peer count";
+        return false;
+    }
+    std::set<std::uint32_t> local_slots;
+    clear_signal_mask = require_lifecycle ? 0xFu : 0u;
+    for (const PrereqHostAnalysis& host : hosts) {
+        if (host.peer_count != peer_count || host.roster_token != hosts.front().roster_token ||
+            host.observed_player_by_slot != hosts.front().observed_player_by_slot ||
+            (require_lifecycle &&
+             host.new_game_player_by_slot != hosts.front().new_game_player_by_slot)) {
+            error = "cross-endpoint roster token or stable/new-game slot-to-player mapping mismatch";
+            return false;
+        }
+        if (!local_slots.insert(host.local_slot).second) {
+            error = "duplicate local slot across diagnostic logs";
+            return false;
+        }
+        if (require_lifecycle) clear_signal_mask &= host.clear_signal_mask;
+    }
+    for (std::uint32_t slot = 0; slot < peer_count; ++slot) {
+        if (local_slots.count(slot) != 1) {
+            error = "diagnostic logs do not cover every canonical local slot";
+            return false;
+        }
+    }
+    if (require_lifecycle && !clear_signal_mask) {
+        error = "endpoints did not share one reliable native return-menu clear signal";
+        return false;
+    }
+    return true;
+}
+
+int AnalyzeM5FixedEvidence(const Options& options, bool require_lifecycle) {
+    std::vector<PrereqHostAnalysis> hosts;
+    std::string error;
+    for (const auto& path : options.analyze_paths) {
+        std::vector<ParsedEvent> events;
+        if (!LoadEvents(path, events, error)) {
+            std::cerr << "M5-fixed prerequisite analysis IO/JSON failure: " << error << "\n";
+            return 2;
+        }
+        PrereqHostAnalysis host{};
+        if (!AnalyzePrereqHost(events, host, error, require_lifecycle)) {
+            std::cerr << "M5-fixed "
+                      << (require_lifecycle ? "prerequisite" : "mapping")
+                      << " gate failed for " << path.string()
+                      << ": " << error << "\n";
+            return 1;
+        }
+        hosts.push_back(host);
+    }
+    std::uint32_t clear_signals = 0;
+    if (!PrereqGroupCorresponds(hosts, error, clear_signals, require_lifecycle)) {
+        std::cerr << "M5-fixed "
+                  << (require_lifecycle ? "prerequisite" : "mapping")
+                  << " group gate failed: " << error << "\n";
+        return 1;
+    }
+    std::cout << "PASS: M5-fixed "
+              << (require_lifecycle ? "prerequisite" : "mapping")
+              << " evidence; peers=" << hosts.size()
+              << " mapping=";
+    for (std::uint32_t slot = 0; slot < hosts.front().peer_count; ++slot) {
+        if (slot) std::cout << ",";
+        std::cout << "slot" << slot << "->player"
+                  << hosts.front().observed_player_by_slot[slot]
+                  << "(" << hosts.front().correlation_votes[slot] << " votes)";
+    }
+    if (require_lifecycle) {
+        std::cout << " newGameMapping=";
+        for (std::uint32_t slot = 0; slot < hosts.front().peer_count; ++slot) {
+            if (slot) std::cout << ",";
+            std::cout << "slot" << slot << "->player"
+                      << hosts.front().new_game_player_by_slot[slot];
+        }
+        std::cout << " clearSignals=";
+        if (clear_signals & (1u << 0)) std::cout << "manager_absent ";
+        if (clear_signals & (1u << 1)) std::cout << "backend_not_steam ";
+        if (clear_signals & (1u << 2)) std::cout << "manager_changed ";
+        if (clear_signals & (1u << 3)) std::cout << "frame_rollback ";
+    }
+    std::cout << "\n";
+    return 0;
+}
+
+std::vector<ParsedEvent> BuildSyntheticPrereqEvents(std::uint32_t local_slot) {
+    std::vector<ParsedEvent> events;
+    std::uint64_t sequence = 1;
+    auto lifecycle = [&](DiagnosticStage stage, std::uint32_t backend,
+                         std::uint32_t flags, std::uint32_t device_count,
+                         std::uint32_t frame) {
+        ParsedEvent event{};
+        event.sequence = sequence++;
+        event.type = "lifecycle_signal";
+        event.online_frame = frame;
+        event.result = flags;
+        event.related_channel = 3;
+        event.related_length = static_cast<std::uint32_t>(stage);
+        event.value0 = backend;
+        event.value1 = stage == DiagnosticStage::NewOnlineGame ? 2u : 1u;
+        event.value2 = device_count;
+        event.value3 = 1;
+        events.push_back(event);
+    };
+    auto roster = [&](DiagnosticStage stage, std::uint32_t frame) {
+        ParsedEvent event{};
+        event.sequence = sequence++;
+        event.type = "mapping_roster";
+        event.online_frame = frame;
+        event.result = 0;
+        event.related_length = static_cast<std::uint32_t>(stage);
+        event.crc32 = 0x10203040u;
+        event.value0 = 2;
+        event.value1 = local_slot;
+        event.value2 = stage == DiagnosticStage::NewOnlineGame ? 2u : 1u;
+        event.value3 = 1;
+        events.push_back(event);
+    };
+    auto device = [&](DiagnosticStage stage, std::uint32_t frame,
+                      std::uint32_t slot, std::uint32_t crc) {
+        ParsedEvent event{};
+        event.sequence = sequence++;
+        event.type = "mapping_device";
+        event.online_frame = frame;
+        event.result = 1;
+        event.related_length = static_cast<std::uint32_t>(stage);
+        event.crc32 = crc;
+        event.value0 = slot == 0 ? 1u : 0u;
+        event.value1 = slot;
+        event.value3 = stage == DiagnosticStage::NewOnlineGame ? 2u : 1u;
+        events.push_back(event);
+    };
+    auto lua = [&](DiagnosticStage stage, std::uint32_t frame, std::uint32_t kind,
+                   std::uint32_t player, std::int32_t a, std::int32_t b) {
+        ParsedEvent event{};
+        event.sequence = sequence++;
+        event.type = "mapping_lua_player";
+        event.online_frame = frame;
+        event.result = kind;
+        event.related_length = static_cast<std::uint32_t>(stage);
+        event.value0 = player;
+        event.value1 = static_cast<std::uint32_t>(a);
+        event.value2 = static_cast<std::uint32_t>(b);
+        event.value3 = 1;
+        events.push_back(event);
+    };
+
+    lifecycle(DiagnosticStage::SinglePlayer, 0, 0, 1, 0);
+    lifecycle(DiagnosticStage::OnlineLobbySolo, 2, (1u << 0) | (1u << 2), 1, 10);
+    lifecycle(DiagnosticStage::OnlineRosterStable, 2, (1u << 0) | (1u << 2), 2, 100);
+    roster(DiagnosticStage::OnlineRosterStable, 100);
+
+    for (std::uint32_t player = 0; player < 2; ++player) {
+        lua(DiagnosticStage::OnlineRosterStable, 100, 1, player,
+            static_cast<std::int32_t>(player + 10),
+            static_cast<std::int32_t>(1000 + player));
+    }
+
+    for (std::uint32_t frame = 100; frame <= 1160; ++frame) {
+        const bool player1_moving = (frame >= 200 && frame < 320) ||
+                                    (frame >= 440 && frame < 560);
+        const bool player0_moving = (frame >= 680 && frame < 800) ||
+                                    (frame >= 920 && frame < 1040);
+        const std::uint32_t crc0 = 10u + (frame >= 200) + (frame >= 320) +
+                                   (frame >= 440) + (frame >= 560);
+        const std::uint32_t crc1 = 20u + (frame >= 680) + (frame >= 800) +
+                                   (frame >= 920) + (frame >= 1040);
+        for (std::uint32_t slot = 0; slot < 2; ++slot) {
+            device(DiagnosticStage::OnlineRosterStable, frame, slot,
+                   slot == 0 ? crc0 : crc1);
+        }
+        lua(DiagnosticStage::OnlineRosterStable, frame, 2, 0,
+            0, player0_moving ? 1000 : 0);
+        lua(DiagnosticStage::OnlineRosterStable, frame, 2, 1,
+            player1_moving ? 1000 : 0, 0);
+    }
+    roster(DiagnosticStage::OnlineRosterStable, 3101);
+
+    lifecycle(DiagnosticStage::TemporaryDisconnect, 2,
+              (1u << 0) | (1u << 2), 1, 3200);
+    lifecycle(DiagnosticStage::Recovered, 2, (1u << 0) | (1u << 2), 2, 3300);
+    lua(DiagnosticStage::ReturnMenu, 3400, 3, 2, 1, 3400);
+    lifecycle(DiagnosticStage::ReturnMenu, 0, (1u << 1), 0, kInvalidObservation);
+    lifecycle(DiagnosticStage::NewOnlineGame, 2,
+              (1u << 0) | (1u << 1) | (1u << 2), 2, 0);
+    lua(DiagnosticStage::NewOnlineGame, 0, 3, 1, 0, 0);
+    roster(DiagnosticStage::NewOnlineGame, 1);
+    for (std::uint32_t slot = 0; slot < 2; ++slot) {
+        device(DiagnosticStage::NewOnlineGame, 1, slot, slot == 0 ? 10u : 20u);
+    }
+    for (std::uint32_t player = 0; player < 2; ++player) {
+        lua(DiagnosticStage::NewOnlineGame, 1, 1, player,
+            static_cast<std::int32_t>(player + 10),
+            static_cast<std::int32_t>(2000 + player));
+    }
+    return events;
+}
+
 void PrintUsage() {
     std::wcerr
         << L"usage:\n"
         << L"  isaac-sync-probe-injector --pid <pid> --mode passive --log <path> [--dll <path>] [--duration <sec>] [--keep-loaded]\n"
+        << L"  isaac-sync-probe-injector --pid <pid> --mode mapping --log <path> [--duration <sec>]\n"
         << L"  isaac-sync-probe-injector --new-session\n"
         << L"  isaac-sync-probe-injector --pid <pid> --mode active --peer auto --session <32hex> --count 512 --log <path>\n"
         << L"  isaac-sync-probe-injector --status <pid>\n"
         << L"  isaac-sync-probe-injector --arm <pid> --session <32hex>\n"
         << L"  isaac-sync-probe-injector --disarm <pid> --session <32hex>\n"
+        << L"  isaac-sync-probe-injector --mark-stage <pid> <1..7>\n"
         << L"  isaac-sync-probe-injector --unload <pid> [--dll <path>]\n"
         << L"  isaac-sync-probe-injector --analyze-pair <host-a.jsonl> <host-b.jsonl> --session <32hex>\n"
+        << L"  isaac-sync-probe-injector --analyze-m5-fixed-mapping <log1> <log2> [log3] [log4]\n"
+        << L"  isaac-sync-probe-injector --analyze-m5-fixed-prereqs <log1> <log2> [log3] [log4]\n"
         << L"  isaac-sync-probe-injector --self-test\n";
 }
 
@@ -978,6 +1655,69 @@ int SelfTest() {
     if (!PairCorresponds(first, second)) return 16;
     second.receives[PacketKey{1, 2, 1, 2}] = 1;
     if (PairCorresponds(first, second)) return 17;
+    std::vector<PrereqHostAnalysis> prereq_hosts;
+    std::string prereq_error;
+    for (std::uint32_t local_slot = 0; local_slot < 2; ++local_slot) {
+        PrereqHostAnalysis host{};
+        if (!AnalyzePrereqHost(BuildSyntheticPrereqEvents(local_slot), host,
+                               prereq_error, true)) {
+            std::cerr << "synthetic prerequisite host failed: " << prereq_error << "\n";
+            return 21;
+        }
+        prereq_hosts.push_back(host);
+    }
+    std::uint32_t prereq_clear_signals = 0;
+    if (!PrereqGroupCorresponds(prereq_hosts, prereq_error,
+                                prereq_clear_signals, true) ||
+        prereq_clear_signals == 0 ||
+        prereq_hosts.front().observed_player_by_slot[0] != 1 ||
+        prereq_hosts.front().observed_player_by_slot[1] != 0) {
+        std::cerr << "synthetic prerequisite group failed: " << prereq_error << "\n";
+        return 22;
+    }
+    std::vector<PrereqHostAnalysis> mapping_only_hosts;
+    for (std::uint32_t local_slot = 0; local_slot < 2; ++local_slot) {
+        std::vector<ParsedEvent> mapping_events;
+        for (const ParsedEvent& event : BuildSyntheticPrereqEvents(local_slot)) {
+            if (event.related_length == static_cast<std::uint32_t>(
+                    DiagnosticStage::OnlineRosterStable)) {
+                mapping_events.push_back(event);
+            }
+        }
+        PrereqHostAnalysis host{};
+        prereq_error.clear();
+        if (!AnalyzePrereqHost(mapping_events, host, prereq_error, false)) {
+            std::cerr << "synthetic mapping-only host failed: " << prereq_error << "\n";
+            return 25;
+        }
+        mapping_only_hosts.push_back(host);
+    }
+    std::uint32_t ignored_clear_signals = 0;
+    if (!PrereqGroupCorresponds(mapping_only_hosts, prereq_error,
+                                ignored_clear_signals, false)) {
+        std::cerr << "synthetic mapping-only group failed: " << prereq_error << "\n";
+        return 26;
+    }
+    auto short_pulse_events = BuildSyntheticPrereqEvents(0);
+    for (ParsedEvent& event : short_pulse_events) {
+        if (event.type == "mapping_lua_player" && event.result == 2 &&
+            event.value0 == 1 && event.online_frame == 319) {
+            event.value1 = 0;
+        }
+    }
+    PrereqHostAnalysis rejected_host{};
+    prereq_error.clear();
+    if (AnalyzePrereqHost(short_pulse_events, rejected_host, prereq_error, false)) {
+        std::cerr << "synthetic prerequisite accepted a sub-120-frame pulse\n";
+        return 23;
+    }
+    auto privacy_leak_events = BuildSyntheticPrereqEvents(0);
+    privacy_leak_events.front().pointer0 = 1;
+    prereq_error.clear();
+    if (AnalyzePrereqHost(privacy_leak_events, rejected_host, prereq_error, false)) {
+        std::cerr << "synthetic prerequisite accepted an address-bearing log\n";
+        return 24;
+    }
     std::cout << "self-test passed: shared event size=" << sizeof(ProbeEvent)
               << ", shared buffer size=" << sizeof(SharedProbeBuffer)
               << ", active packet size=" << sizeof(ActivePacket)
@@ -1006,8 +1746,14 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     if (options.action == Action::AnalyzePair) return AnalyzePair(options);
+    if (options.action == Action::AnalyzeM5FixedMapping) {
+        return AnalyzeM5FixedEvidence(options, false);
+    }
+    if (options.action == Action::AnalyzeM5FixedPrereqs) {
+        return AnalyzeM5FixedEvidence(options, true);
+    }
     if (options.action == Action::Status || options.action == Action::Arm ||
-        options.action == Action::Disarm) {
+        options.action == Action::Disarm || options.action == Action::MarkStage) {
         return ControlExisting(options);
     }
 
@@ -1065,6 +1811,7 @@ int wmain(int argc, wchar_t** argv) {
     shared->capacity = kEventCapacity;
     shared->process_id = options.pid;
     shared->mode = static_cast<std::uint32_t>(options.mode);
+    shared->diagnostic_stage = static_cast<LONG>(DiagnosticStage::Unspecified);
     strncpy_s(shared->active_peer, options.peer.c_str(), _TRUNCATE);
     if (options.mode == ProbeMode::Active) {
         std::memcpy(shared->active.session_id, options.session.data(), options.session.size());
@@ -1152,7 +1899,7 @@ int wmain(int argc, wchar_t** argv) {
         drain_available();
         log.flush();
         const auto now = std::chrono::steady_clock::now();
-        if (options.mode == ProbeMode::Passive) {
+        if (options.mode != ProbeMode::Active) {
             if (now >= passive_deadline) break;
         } else {
             const ActivePhase phase = static_cast<ActivePhase>(

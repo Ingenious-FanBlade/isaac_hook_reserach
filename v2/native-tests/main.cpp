@@ -12,6 +12,7 @@
 
 #include <Windows.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
@@ -96,11 +97,15 @@ struct Endpoint {
         config.peer_count = count;
         config.local_slot = slot;
         config.local_online_frame = 100 + slot;
-        for (std::uint16_t index = 0; index < count; ++index)
+        for (std::uint16_t index = 0; index < count; ++index) {
             config.steam_ids[index] = 1000 + index * 10;
-        CHECK(ComputeRosterHash(config.steam_ids.data(), count, config.roster_hash));
-        config.build_hash = HashText("m5-build");
-        config.manifest_hash = HashText("m5-manifest");
+            config.player_slots_in_game_order[index] = index;
+        }
+        CHECK(ComputeRosterHash(config.steam_ids.data(),
+                                config.player_slots_in_game_order.data(),
+                                count, config.roster_hash));
+        config.build_hash = HashText("m5-fixed-build");
+        config.manifest_hash = HashText("m5-fixed-manifest");
     }
 };
 
@@ -249,6 +254,23 @@ int PublicationOriginal(int value) { return value + 7; }
 int (*g_publication_original)(int) = nullptr;
 int PublicationWrapper(int value) { return g_publication_original(value); }
 
+// The real target returns bool in AL only.  These x86 stubs deliberately leave
+// the upper EAX bytes dirty so the test fails if the hook ABI regresses to a
+// 32-bit integer return type.
+extern "C" __declspec(naked) std::uint32_t DirtyFalseFrameUpdate() {
+    __asm {
+        mov eax, 0A5A5A500h
+        ret
+    }
+}
+
+extern "C" __declspec(naked) std::uint32_t DirtyTrueFrameUpdate() {
+    __asm {
+        mov eax, 0A5A5A501h
+        ret
+    }
+}
+
 void TestPublicationAndRuntimeModules() {
     int (*slot)(int) = &PublicationOriginal;
     PublishOriginalBeforeIatReplacement(
@@ -265,6 +287,19 @@ void TestPublicationAndRuntimeModules() {
                                             call.data() + 7, patch, &original));
     CHECK(original == call.data() + 5);
     CHECK(runtime::RestoreRelativeCallPatch(patch));
+
+    const auto dirty_false = reinterpret_cast<runtime::FrameUpdateFn>(&DirtyFalseFrameUpdate);
+    const auto dirty_true = reinterpret_cast<runtime::FrameUpdateFn>(&DirtyTrueFrameUpdate);
+    CHECK(!dirty_false(nullptr));
+    CHECK(dirty_true(nullptr));
+    CHECK(runtime::ClassifyFrameDispatchTransition(false, false) ==
+          runtime::FrameDispatchTransition::BaseStalled);
+    CHECK(runtime::ClassifyFrameDispatchTransition(true, true) ==
+          runtime::FrameDispatchTransition::BaseAdvanced);
+    CHECK(runtime::ClassifyFrameDispatchTransition(false, true) ==
+          runtime::FrameDispatchTransition::DispatchDuringStall);
+    CHECK(runtime::ClassifyFrameDispatchTransition(true, false) ==
+          runtime::FrameDispatchTransition::DispatchMissing);
 
     runtime::SteamNetworking006Context context{};
     CHECK(!runtime::ValidateSteamNetworking006(context));
@@ -296,14 +331,21 @@ void TestHashesManifestRosterAndTokens() {
     CHECK(first_hash == second_hash);
 
     const std::array<std::uint64_t, 3> ids{{10, 20, 30}};
+    const std::array<std::uint16_t, 3> identity_slots{{0, 1, 2}};
     Hash256 roster_hash{};
-    CHECK(ComputeRosterHash(ids.data(), 3, roster_hash));
+    CHECK(ComputeRosterHash(ids.data(), identity_slots.data(), 3, roster_hash));
     static constexpr std::uint8_t expected_roster[32] = {
-        0x98,0xEB,0x0B,0x44,0x49,0x43,0x53,0xBA,0x73,0x3C,0x3D,0x64,0x7D,0x43,0xF2,0xAE,
-        0xDE,0xEE,0x88,0x62,0xD9,0x25,0x82,0x78,0x51,0x01,0x23,0xFD,0x71,0x1E,0xE6,0x2A,
+        0x7A,0x85,0x0C,0xDD,0x18,0x43,0x40,0x68,0xBF,0x2C,0xE7,0xD3,0x64,0xF5,0xE5,0x45,
+        0x33,0xC5,0xEA,0x2D,0xF3,0xD4,0x69,0xE5,0x8A,0x0A,0xD5,0x8E,0xB9,0xB7,0x7E,0x5D,
     };
     CHECK(std::memcmp(roster_hash.data(), expected_roster, sizeof(expected_roster)) == 0);
-    CHECK(!ComputeRosterHash(ids.data(), 1, roster_hash));
+    const std::array<std::uint16_t, 3> reversed_slots{{1, 0, 2}};
+    Hash256 reversed_hash{};
+    CHECK(ComputeRosterHash(ids.data(), reversed_slots.data(), 3, reversed_hash));
+    CHECK(reversed_hash != roster_hash);
+    const std::array<std::uint16_t, 3> duplicate_slots{{0, 0, 2}};
+    CHECK(!ComputeRosterHash(ids.data(), duplicate_slots.data(), 3, reversed_hash));
+    CHECK(!ComputeRosterHash(ids.data(), identity_slots.data(), 1, roster_hash));
 
     std::uint64_t token_a = 0;
     std::uint64_t token_b = 0;
@@ -314,7 +356,7 @@ void TestHashesManifestRosterAndTokens() {
     CHECK(token_a != 0 && token_a != token_b);
 }
 
-void TestProtocolV3AndLegacyGoldenVectors() {
+void TestProtocolV4AndLegacyGoldenVectors() {
     const SessionId session = TestSession();
     const CustomFrameOpV1 operation{0x1201, 0x3456, -1234567};
     PacketBuffer packet{};
@@ -322,7 +364,7 @@ void TestProtocolV3AndLegacyGoldenVectors() {
                        0x0102030405060708ull, &operation, sizeof(operation), 0, packet));
     SidecarHeaderV1 header{};
     std::memcpy(&header, packet.bytes.data(), sizeof(header));
-    CHECK(header.protocol_version == 3 && header.crc32 == 0x21587434u);
+    CHECK(header.protocol_version == 4 && header.crc32 == 0x914DF220u);
     static_assert(kMaximumWirePacketSize == 184 && sizeof(HelloPayloadV1) == 108);
 
     PacketBuffer v2 = packet;
@@ -330,6 +372,11 @@ void TestProtocolV3AndLegacyGoldenVectors() {
     const std::uint32_t crc2 = 0x1CE998E8u;
     std::memcpy(v2.bytes.data() + offsetof(SidecarHeaderV1, protocol_version), &version2, 2);
     std::memcpy(v2.bytes.data() + offsetof(SidecarHeaderV1, crc32), &crc2, 4);
+    PacketBuffer v3 = packet;
+    const std::uint16_t version3 = 3;
+    const std::uint32_t crc3 = 0x21587434u;
+    std::memcpy(v3.bytes.data() + offsetof(SidecarHeaderV1, protocol_version), &version3, 2);
+    std::memcpy(v3.bytes.data() + offsetof(SidecarHeaderV1, crc32), &crc3, 4);
     PacketBuffer v1 = packet;
     const std::uint16_t version1 = 1;
     const std::uint32_t crc1 = 0x5A3BAD8Cu;
@@ -340,6 +387,7 @@ void TestProtocolV3AndLegacyGoldenVectors() {
     DecodedPacket decoded{};
     CHECK(DecodePacket(v1.bytes.data(), v1.size, expected, decoded) == PacketError::Version);
     CHECK(DecodePacket(v2.bytes.data(), v2.size, expected, decoded) == PacketError::Version);
+    CHECK(DecodePacket(v3.bytes.data(), v3.size, expected, decoded) == PacketError::Version);
     CHECK(DecodePacket(packet.bytes.data(), packet.size, expected, decoded) == PacketError::None);
 
     std::array<CustomFrameOpV1, kMaxBatchRecords> records{};
@@ -361,15 +409,44 @@ void TestProtocolV3AndLegacyGoldenVectors() {
 }
 
 void TestRosterCanonicalizationAndStability() {
+    const std::array<std::uint64_t, 4> canonical_ids{{10, 20, 30, 40}};
+    const std::array<std::uint32_t, 5> expected_permutations{{0, 0, 2, 6, 24}};
     for (std::size_t count = 2; count <= 4; ++count) {
-        const std::array<std::uint64_t, 4> unordered{{40, 10, 30, 20}};
-        runtime::GroupRoster roster{};
-        CHECK(runtime::CanonicalizeGroupRoster(unordered.data(), count, unordered[0], roster) ==
-              runtime::RosterReadResult::Ready);
-        CHECK(roster.peer_count == count && roster.local_slot < count);
-        for (std::size_t slot = 1; slot < count; ++slot)
-            CHECK(roster.steam_ids[slot - 1] < roster.steam_ids[slot]);
+        std::array<std::uint16_t, 4> order{{0, 1, 2, 3}};
+        std::uint32_t permutation_count = 0;
+        do {
+            std::array<std::uint64_t, 4> raw_ids{};
+            for (std::size_t player_index = 0; player_index < count; ++player_index)
+                raw_ids[player_index] = canonical_ids[order[player_index]];
+            runtime::GroupRoster roster{};
+            CHECK(runtime::CanonicalizeGroupRoster(raw_ids.data(), count, canonical_ids[0],
+                                                    roster) == runtime::RosterReadResult::Ready);
+            CHECK(roster.peer_count == count && roster.local_slot == 0);
+            for (std::size_t player_index = 0; player_index < count; ++player_index) {
+                const std::uint16_t expected_slot = order[player_index];
+                CHECK(roster.player_slots_in_game_order[player_index] == expected_slot);
+                CHECK(roster.player_index_by_slot[expected_slot] == player_index);
+            }
+            for (std::uint16_t slot = 0; slot < count; ++slot) {
+                std::uint16_t player_index = UINT16_MAX;
+                CHECK(runtime::QueryPlayerIndexForSlot(roster, slot, player_index) ==
+                      runtime::PlayerIndexQueryResult::Ready);
+                CHECK(player_index == roster.player_index_by_slot[slot]);
+            }
+            ++permutation_count;
+        } while (std::next_permutation(order.begin(), order.begin() + count));
+        CHECK(permutation_count == expected_permutations[count]);
     }
+
+    const std::array<std::uint64_t, 2> reversed_two{{20, 10}};
+    runtime::GroupRoster reversed_roster{};
+    CHECK(runtime::CanonicalizeGroupRoster(reversed_two.data(), 2, 10, reversed_roster) ==
+          runtime::RosterReadResult::Ready);
+    CHECK(reversed_roster.player_slots_in_game_order[0] == 1 &&
+          reversed_roster.player_slots_in_game_order[1] == 0 &&
+          reversed_roster.player_index_by_slot[0] == 1 &&
+          reversed_roster.player_index_by_slot[1] == 0);
+
     const std::array<std::uint64_t, 5> too_many{{1,2,3,4,5}};
     runtime::GroupRoster roster{};
     CHECK(runtime::CanonicalizeGroupRoster(too_many.data(), 1, 1, roster) ==
@@ -383,16 +460,30 @@ void TestRosterCanonicalizationAndStability() {
     CHECK(runtime::CanonicalizeGroupRoster(missing.data(), 3, 9, roster) ==
           runtime::RosterReadResult::LocalMismatch);
 
+    const std::array<std::uint64_t, 3> zero{{1,0,3}};
+    CHECK(runtime::CanonicalizeGroupRoster(zero.data(), 3, 1, roster) ==
+          runtime::RosterReadResult::Invalid);
+
     CHECK(runtime::CanonicalizeGroupRoster(missing.data(), 3, 2, roster) ==
           runtime::RosterReadResult::Ready);
     runtime::GroupRosterStabilityTracker tracker;
     CHECK(tracker.Observe(roster, false) == runtime::RosterStabilityResult::Waiting);
     CHECK(tracker.Observe(roster, false) == runtime::RosterStabilityResult::Frozen);
-    runtime::GroupRoster changed = roster;
-    changed.steam_ids[2] = 4;
-    CHECK(ComputeRosterHash(changed.steam_ids.data(), changed.peer_count, changed.roster_hash));
+    const std::array<std::uint64_t, 3> changed_order{{2,1,3}};
+    runtime::GroupRoster changed{};
+    CHECK(runtime::CanonicalizeGroupRoster(changed_order.data(), 3, 2, changed) ==
+          runtime::RosterReadResult::Ready);
+    CHECK(changed.steam_ids == roster.steam_ids && changed.roster_hash != roster.roster_hash);
     CHECK(tracker.Observe(changed, true) == runtime::RosterStabilityResult::Waiting);
     CHECK(tracker.Observe(changed, true) == runtime::RosterStabilityResult::Changed);
+    tracker.Reset();
+    std::uint16_t player_index = UINT16_MAX;
+    CHECK(runtime::QueryPlayerIndexForSlot({}, 0, player_index) ==
+          runtime::PlayerIndexQueryResult::Unavailable);
+    CHECK(runtime::QueryPlayerIndexForSlot(roster, -1, player_index) ==
+          runtime::PlayerIndexQueryResult::OutOfRange);
+    CHECK(runtime::QueryPlayerIndexForSlot(roster, 3, player_index) ==
+          runtime::PlayerIndexQueryResult::OutOfRange);
 }
 
 void TestFrameStoreAtomicBatchAndSealer() {
@@ -483,6 +574,21 @@ void TestGroupMismatchEarlyRecordAndFanoutRetry() {
     }
     {
         MemoryNetwork network;
+        Endpoints endpoints = MakeEndpoints(network, 2);
+        endpoints[1]->config.player_slots_in_game_order[0] = 1;
+        endpoints[1]->config.player_slots_in_game_order[1] = 0;
+        CHECK(ComputeRosterHash(
+            endpoints[1]->config.steam_ids.data(),
+            endpoints[1]->config.player_slots_in_game_order.data(), 2,
+            endpoints[1]->config.roster_hash));
+        SessionId empty{};
+        CHECK(endpoints[1]->engine.Start(endpoints[1]->config, empty, 1));
+        CHECK(endpoints[0]->engine.Start(endpoints[0]->config, TestSession(), 1));
+        CHECK(!Pump(network, endpoints));
+        CHECK(endpoints[1]->engine.State() == RuntimeState::FailedPreActive);
+    }
+    {
+        MemoryNetwork network;
         Endpoints endpoints = MakeEndpoints(network, 3);
         StartWarmup(network, endpoints);
         const CustomFrameOpV1 operation{0x1201, 1, 1};
@@ -543,7 +649,7 @@ void TestMeshTransportAndTombstone() {
 }
 
 void TestIpcV4Contract() {
-    static_assert(kIpcMagic == 0x354D5349u && kIpcAbiVersion == 4);
+    static_assert(kIpcMagic == 0x464D5349u && kIpcAbiVersion == 4);
     static_assert(kIpcEventCapacity == 8192);
     static_assert(sizeof(IpcEventV4) == 232);
     static_assert(offsetof(IpcEventV4, recipient_slot) == 88);
@@ -553,7 +659,7 @@ void TestIpcV4Contract() {
     static_assert(sizeof(SharedControlBlockV4) == 1901648);
     wchar_t mapping[64]{};
     BuildIpcMappingName(1234, mapping);
-    CHECK(std::wstring(mapping) == L"Local\\IsaacSyncV2.M5.1234");
+    CHECK(std::wstring(mapping) == L"Local\\IsaacSyncV2.M5Fixed.1234");
 }
 
 } // namespace
@@ -561,7 +667,7 @@ void TestIpcV4Contract() {
 int main() {
     TestPublicationAndRuntimeModules();
     TestHashesManifestRosterAndTokens();
-    TestProtocolV3AndLegacyGoldenVectors();
+    TestProtocolV4AndLegacyGoldenVectors();
     TestRosterCanonicalizationAndStability();
     TestFrameStoreAtomicBatchAndSealer();
     TestDispatcherForAllPeerCounts();
@@ -569,7 +675,7 @@ int main() {
     TestGroupMismatchEarlyRecordAndFanoutRetry();
     TestMeshTransportAndTombstone();
     TestIpcV4Contract();
-    std::cout << "Isaac Sync V2/M5 native tests passed\n"
+    std::cout << "Isaac Sync V2/M5-fixed native tests passed\n"
               << "  protocol=" << kProtocolVersion << ", maxPeers=" << kMaximumPeerCount << "\n"
               << "  SidecarHeaderV1=" << sizeof(SidecarHeaderV1) << " bytes\n"
               << "  IpcEventV4=" << sizeof(IpcEventV4) << " bytes\n"

@@ -2,21 +2,24 @@
 
 本文面向编写 Isaac Sync Mod 的 Lua 作者，说明 `Isaac.Sync` 的公开接口、生命周期和确定性约束。
 
-当前可运行的发布接口是 **V2/M5**：protocol v3、2–4 个 Steam peer、固定整数 payload。本文也包含 **V2/M6 设计预览**，但 M6 的 protocol v4、派生 port 和浮点 payload 尚未包含在 M5 DLL 中。不要把 M6 调用方式用于 M5，也不要在同一联机会话混用 M4、M5 与未来 M6 的 DLL 或 Mod。
+当前供 Mod 适配测试的接口是 **V2/M5-fixed**：protocol v4、2–4 个 Steam peer、固定整数 payload，以及冻结的 `senderSlot -> Isaac.GetPlayer(index)` 映射。M5-fixed 已完成 2 peer 正序与反序实机运行，但收集到的退场日志仍因 lead-frame 尾部未排空和会话后的 Lua cleanup 超时而未通过完整 `--analyze-group` 门禁；3/4 peer 只有离线排列测试，尚无实机证据。
 
-完整协议规则以 [M5 设计](custom-sync-v2-m5-design.md) 为准；M6 的未来契约以 [M6 设计](custom-sync-v2-m6-design.md) 为准。
+旧 **V2/M5** 是 protocol v3，不包含玩家映射 API。本文也包含 **V2/M6 设计预览**；M6 使用 protocol v5、派生 port 和浮点 payload，尚未包含在 M5-fixed DLL 中。不要在同一联机会话混用 M4、M5、M5-fixed 或未来 M6 的 DLL、Injector 与 Mod。
+
+完整协议规则以 [M5-fixed 设计](custom-sync-v2-m5-fixed-design.md) 为准；旧接口见 [M5 设计](custom-sync-v2-m5-design.md)，M6 的未来契约见 [M6 设计](custom-sync-v2-m6-design.md)。
 
 ## 版本选择
 
-| 项目 | 当前 M5（可运行） | M6（设计中） |
-| --- | --- | --- |
-| protocol / IPC | v3 / ABI 4 | v4 / ABI 5 |
-| `Register` | `Register(syncId, version, port, handler)` | `Register(syncId, version, handler)` |
-| `Register` 成功值 | `true` | 派生出的 port |
-| payload | 严格 `int32` Lua integer | `int32` Lua integer 或 finite binary64 Lua float |
-| 产物 | `out/M5` | 计划为 `out/M6` |
+| 项目 | 旧 M5 | 当前 M5-fixed（适配测试） | M6（设计中） |
+| --- | --- | --- | --- |
+| protocol / IPC | v3 / ABI 4 | v4 / ABI 4 | v5 / ABI 5 |
+| `Register` | `Register(syncId, version, port, handler)` | 同 M5 | `Register(syncId, version, handler)` |
+| `Register` 成功值 | `true` | `true` | 派生出的 port |
+| 玩家映射 | 无 | `GetPlayerIndexForSlot(senderSlot)` | 尚待 M6 设计衔接 |
+| payload | 严格 `int32` Lua integer | 严格 `int32` Lua integer | `int32` Lua integer 或 finite binary64 Lua float |
+| 产物 | `out/M5` | `out/M5-fixed` | 计划为 `out/M6` |
 
-本文的“当前 API”章节只描述 M5。M6 预览不改变 M5 的源码兼容性结论。
+本文的“当前 API”章节只描述 M5-fixed。M6 预览不改变 M5-fixed 的适配方式；旧 M5 Mod 若需要把 operation 作用到具体玩家，必须先迁移到 M5-fixed，不能继续把 `senderSlot` 直接传给 `Isaac.GetPlayer`。
 
 ## 使用前提
 
@@ -27,11 +30,11 @@
 - 部署完全相同版本的 Native DLL、Injector 和 Isaac.Sync Mod 文件；
 - 使用相同的 `syncId`、version、port 与 handler 实现；manifest 按规范排序，注册顺序本身不参与 manifest hash；
 - 在任何 Mod 调用 `Start` 前完成该会话所需的全部 `Register`；
-- 使用 Steam backend，且 M5 roster 稳定为 2–4 个唯一 Steam peer。
+- 使用 Steam backend，且 M5-fixed roster 稳定为 2–4 个唯一 Steam peer；当前只实机验证了 2 peer。
 
-`Start` 冻结 manifest 后不能再注册新的 handler。因此多个独立 Mod 若要共同使用 Isaac.Sync，必须使用共享 bootstrap，让所有 Mod 先完成注册再只调用一次 `Start`。单独 Mod 不应与 M5 smoke Mod 同时启用。
+`Start` 冻结 manifest 后不能再注册新的 handler。因此多个独立 Mod 若要共同使用 Isaac.Sync，必须使用共享 bootstrap，让所有 Mod 先完成注册再只调用一次 `Start`。单独 Mod 不应与 M5 或 M5-fixed smoke Mod 同时启用。
 
-## 当前 M5 API
+## 当前 M5-fixed API
 
 ### `Isaac.Sync.Register`
 
@@ -56,7 +59,7 @@ handler 签名固定为：
 local function handler(senderSlot, opcode, payload, frame)
     -- senderSlot: 0 .. GetPeerCount() - 1
     -- opcode:     Lua integer 0 .. 65535
-    -- payload:    M5 中为 Lua integer INT32_MIN .. INT32_MAX
+    -- payload:    M5-fixed 中为 Lua integer INT32_MIN .. INT32_MAX
     -- frame:      当前 absolute online frame，Lua integer
 end
 ```
@@ -93,7 +96,7 @@ local slot = Isaac.Sync.GetLocalSlot()
 
 不接受参数。stable roster 已冻结时返回 Lua integer `0..GetPeerCount()-1`；未进入稳定 2–4 peer roster、正常 reset 后或 session 尚未重新发现 roster 时返回 `nil`。
 
-slot 来自排序后的 Steam roster，是该 session 内确定性 sender 顺序的一部分。它不是本地 co-op 玩家编号，也不能用来推导或暴露 SteamID64。
+slot 来自排序后的 Steam roster，是该 session 内确定性 sender 顺序的一部分。它不是本地 co-op 玩家编号，也不能用来推导或暴露 SteamID64。需要定位游戏玩家时必须调用 `GetPlayerIndexForSlot`。
 
 ### `Isaac.Sync.GetPeerCount`
 
@@ -112,6 +115,32 @@ if peerCount == nil or senderSlot < 0 or senderSlot >= peerCount then
 end
 ```
 
+### `Isaac.Sync.GetPlayerIndexForSlot`
+
+```lua
+local playerIndex, err = Isaac.Sync.GetPlayerIndexForSlot(senderSlot)
+```
+
+把确定性的网络 `senderSlot` 转换为本局冻结的 `Isaac.GetPlayer(playerIndex)` 索引。它只查询已经冻结的 roster 映射，不会在调用时重新读取原版 device vector。
+
+调用必须且只能提供一个严格 Lua integer：
+
+- stable roster 尚未冻结时，合法调用只返回一个 `nil`，没有第二个 error 值；
+- roster 已冻结且 slot 合法时，返回 Lua integer `0..GetPeerCount()-1`；
+- 参数数量错误、非 integer、slot 越界、Lua state 或线程错误时返回 `nil, error`；
+- 同一 ACTIVE session 内结果固定不变；roster 或映射发生稳定变化时 runtime 会结束当前 session，并在新 roster 冻结前重新返回 `nil`。
+
+当前模型要求一个 Steam peer 对应一个游戏玩家。不要使用 `ControllerIndex`、HUD 顺序、输入相关性或房主身份自行推导映射，也不要假设 `senderSlot == playerIndex`。本端玩家索引同样通过组合查询取得：
+
+```lua
+local localSlot = Isaac.Sync.GetLocalSlot()
+local localPlayerIndex = localSlot ~= nil
+    and Isaac.Sync.GetPlayerIndexForSlot(localSlot)
+    or nil
+```
+
+Mod 可以在进入 ACTIVE 时缓存整数映射，但不应跨 session 缓存映射或 `EntityPlayer` 对象。需要操作玩家时用本 session 的映射重新调用 `Isaac.GetPlayer(playerIndex)`。
+
 ### `Isaac.Sync.Send`
 
 ```lua
@@ -120,7 +149,7 @@ local targetFrame, err = Isaac.Sync.Send(port, opcode, payload)
 
 在 future absolute frame 安排一个本地 operation。成功返回目标 frame 的 Lua integer；失败返回 `nil, error`，不会部分入队或推进 sidecar sequence。
 
-M5 的参数全部必须为严格 Lua integer：
+M5-fixed 的参数全部必须为严格 Lua integer：
 
 | 参数 | 范围 | 说明 |
 | --- | --- | --- |
@@ -128,15 +157,15 @@ M5 的参数全部必须为严格 Lua integer：
 | `opcode` | `0..65535` | 由 Mod 自行定义并在 handler 中验证。 |
 | `payload` | `-2147483648..2147483647` | 传输为固定 `int32`。 |
 
-成功条件还包括：调用来自绑定主 Lua state/主线程、manifest 已冻结、runtime 为 ACTIVE、当前 online frame 和 local sealer 可用，并且计算出的 target 尚未被该本地 slot 的另一条 operation 占用。target 总在未来，至少受 M5 lead frame 约束；不要假设它恰好等于某个常量偏移。
+成功条件还包括：调用来自绑定主 Lua state/主线程、manifest 已冻结、runtime 为 ACTIVE、当前 online frame 和 local sealer 可用，并且计算出的 target 尚未被该本地 slot 的另一条 operation 占用。target 总在未来，至少受 M5-fixed lead frame 约束；不要假设它恰好等于某个常量偏移。
 
 每个 local sender slot 在同一个 target frame 最多只能提交一条 operation。两个 Mod 或同一 Mod 的两次 Send 竞争同一个 frame 时，最先成功者保留，后续调用返回 `nil, "frame already occupied"`。只有 Send 成功后才递增本地 ordinal、修改 Mod 的提交状态或显示“已同步”。
 
 调用方不会立即执行自己的 handler。operation 在目标 frame 与每个远端 operation 一起，严格按 sender slot 升序分发给所有 peer；本地发起端也在同一时机执行 handler。handler 内允许再次调用 `Send`，但它只能安排更晚的 future frame，不能修改当前正在分发的 frame。
 
-## M5 推荐模板
+## M5-fixed 推荐模板
 
-下面的模板只使用当前 M5 API。它演示等待 API、一次注册/冻结、动态 peer count 验证和只在成功 Send 后递增 ordinal。
+下面的模板只使用当前 M5-fixed API。它演示等待七项 API、一次注册/冻结、构建 slot/player 双射、动态 peer count 验证和只在成功 Send 后递增 ordinal。
 
 ```lua
 local mod = RegisterMod("Example Isaac Sync Mod", 1)
@@ -150,6 +179,7 @@ local registered = false
 local activeSession = false
 local localOrdinal = 1
 local expectedBySender = {}
+local playerIndexBySlot = {}
 
 local function onOperation(senderSlot, opcode, payload, frame)
     local peerCount = Isaac.Sync.GetPeerCount()
@@ -164,13 +194,24 @@ local function onOperation(senderSlot, opcode, payload, frame)
     end
     expectedBySender[senderSlot] = payload + 1
 
-    -- 在此只执行双方都可重复得到相同结果的游戏逻辑。
+    local playerIndex = Isaac.Sync.GetPlayerIndexForSlot(senderSlot)
+    if playerIndex ~= playerIndexBySlot[senderSlot] then
+        error("frozen player mapping changed")
+    end
+    local player = Isaac.GetPlayer(playerIndex)
+    if player == nil then error("mapped player is unavailable") end
+
+    -- 在此只对 player 执行所有端都可重复得到相同结果的游戏逻辑。
 end
 
 function mod:PostUpdate()
     local sync = Isaac.Sync
     if type(sync) ~= "table" or type(sync.Register) ~= "function" or
-       type(sync.Start) ~= "function" or type(sync.Send) ~= "function" then
+       type(sync.Start) ~= "function" or type(sync.IsActive) ~= "function" or
+       type(sync.GetLocalSlot) ~= "function" or
+       type(sync.GetPeerCount) ~= "function" or
+       type(sync.GetPlayerIndexForSlot) ~= "function" or
+       type(sync.Send) ~= "function" then
         activeSession = false
         return
     end
@@ -195,7 +236,21 @@ function mod:PostUpdate()
         local peerCount = sync.GetPeerCount()
         if peerCount == nil then error("ACTIVE without frozen roster") end
         expectedBySender = {}
-        for slot = 0, peerCount - 1 do expectedBySender[slot] = 1 end
+        playerIndexBySlot = {}
+        local seenPlayers = {}
+        for slot = 0, peerCount - 1 do
+            expectedBySender[slot] = 1
+            local playerIndex, mappingErr = sync.GetPlayerIndexForSlot(slot)
+            if playerIndex == nil then
+                error("player mapping unavailable: " .. tostring(mappingErr))
+            end
+            if playerIndex < 0 or playerIndex >= peerCount or
+               seenPlayers[playerIndex] then
+                error("player mapping is not a bijection")
+            end
+            seenPlayers[playerIndex] = true
+            playerIndexBySlot[slot] = playerIndex
+        end
         localOrdinal = 1
         activeSession = true
     end
@@ -208,7 +263,7 @@ end
 mod:AddCallback(ModCallbacks.MC_POST_UPDATE, mod.PostUpdate)
 ```
 
-实际 Mod 应限制提交频率，避免和自身其它 operation 争用 target。测试 Mod 可参考 `v2/test-mod/isaac-sync-v2-m5-multipeer-smoke`；会改变游戏状态的示例见 `v2/test-mod/isaac-k-to-treasure-room`。
+实际 Mod 应限制提交频率，避免和自身其它 operation 争用 target。测试 Mod 可参考 `v2/test-mod/isaac-sync-v2-m5-fixed-multipeer-smoke`。旧 `isaac-sync-v2-m5-multipeer-smoke` 不验证玩家映射，不能用于 M5-fixed 适配验收。
 
 ## 常见错误与排查
 
@@ -216,16 +271,18 @@ mod:AddCallback(ModCallbacks.MC_POST_UPDATE, mod.PostUpdate)
 | --- | --- | --- |
 | `Isaac.Sync` 为 `nil` | Native DLL 尚未在可验证 Lua callback 绑定，或 DLL/游戏环境不兼容。 | 在后续游戏 callback 重试；检查 Injector 的 runtime 状态。 |
 | `manifest frozen` | 已经调用过 `Start`。 | 不要在同一 Lua state 中再次 Register；新 Mod 必须在 Start 前由共享 bootstrap 注册。 |
-| `manifest port already registered` | 两个 manifest entry 使用同一 M5 port。 | 为其中一个 Mod 选择新的唯一 `1..65535` port，并在所有 endpoint 部署相同修改。 |
+| `manifest port already registered` | 两个 manifest entry 使用同一 M5-fixed port。 | 为其中一个 Mod 选择新的唯一 `1..65535` port，并在所有 endpoint 部署相同修改。 |
 | `sync inactive` | session 尚未 ACTIVE、已经结束或已 fatal。 | 不要把 Send 当可靠队列；等待下一次 `IsActive()` 为 true。 |
 | `frame already occupied` | 同一 local slot 已占用计算出的 target。 | 仅在成功 Send 后更新状态；下一 callback 重试或合并你的 Mod operation。 |
+| `GetPlayerIndexForSlot` 返回单个 `nil` | stable roster 尚未冻结或 reset 后仍在等待新 roster。 | 等待 `GetPeerCount()` 和映射可用；不要猜测或复用上一局映射。 |
+| `senderSlot is outside the frozen roster` | 查询了负数或 `>= GetPeerCount()` 的 slot。 | 把远端数据视为无效；handler 始终先验证 sender slot。 |
 | handler 后整组停止 | handler error、yield、参数验证失败或不同端游戏状态分歧。 | 把 handler 写成纯确定性逻辑，检查所有端 JSONL 的首个 failure。 |
 
 不要根据错误字符串做协议逻辑分支；错误文本供诊断使用，稳定的应用逻辑应基于返回值、`IsActive()` 和你自己的 Mod 状态。
 
 ## M6 API 预览（尚未实现）
 
-M6 将保持六个 API 名称，但改变 `Register` 并扩展 `Send` payload。以下代码只能在未来 M6 DLL、M6 Injector 和 M6 Mod 同时部署时使用：
+当前 M6 设计仍列出六项 API，并改变 `Register`、扩展 `Send` payload；它尚未完成与 M5-fixed 玩家映射 API 的设计衔接。以下代码只能在未来 M6 DLL、M6 Injector 和 M6 Mod 同时部署时使用，M5-fixed Mod 不应据此假设未来 M6 一定保留或删除 `GetPlayerIndexForSlot`：
 
 ```lua
 local port, err = Isaac.Sync.Register(
@@ -244,10 +301,12 @@ M6 不支持 Float32、NaN、Infinity、保留负零、字符串/table/blob payl
 
 ## 确定性编程清单
 
-- 把 `syncId`、version、opcode 和 M5 port 当作联机协议的一部分；修改后必须让所有 endpoint 同步更新。
-- 所有端启用相同 Mod 集、相同版本和相同注册顺序；不要让某端的条件分支改变 manifest。
+- 把 `syncId`、version、opcode 和 M5-fixed port 当作联机协议的一部分；修改后必须让所有 endpoint 同步更新。
+- 所有端启用相同 Mod 集和相同版本，并确保全部 `Register` 都在 `Start` 前完成；注册顺序可以不同，但不能让条件分支改变最终 manifest。
 - `Send` 是未来帧提交，不是即时远程调用；不要依赖 handler 的返回值。
+- `senderSlot` 是 canonical Steam sender slot，不是玩家索引；对玩家执行行为前必须通过本 session 的 `GetPlayerIndexForSlot` 映射。
+- 只缓存当前 ACTIVE session 的整数映射，不跨 session 复用 player index 或 `EntityPlayer` 引用。
 - 每个 handler 对同一 `(senderSlot, opcode, payload, frame)` 必须执行相同逻辑；验证输入后遇到异常应明确报错。
 - 不在 handler 中使用本地时间、RNG、未同步输入、内存地址、文件、网络请求或仅单端存在的实体选择结果。
 - 不把缺失 operation 当 no-op，不手动修改 roster，不在 ACTIVE 中尝试加入/移除 peer。
-- 在真实 2/3/4 peer 运行后，用 Injector 的 `--analyze-group` 分析该组全部 JSONL；离线测试不能替代实机验收。
+- 在真实 2/3/4 peer 运行后，用对应产品的 Injector `--analyze-group` 分析该组全部 JSONL；离线测试不能替代实机验收。M5-fixed 当前只有 2 peer 实机映射证据，且退场日志门禁仍待重新通过。

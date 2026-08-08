@@ -12,6 +12,9 @@
 - [custom-sync-v2-design.md](docs/custom-sync-v2-design.md)：在 V1 基线上启用真实握手、no-op frame store、activation barrier 与 custom ready gate 的 M3 增量规格。
 - [custom-sync-v2-m4-design.md](docs/custom-sync-v2-m4-design.md)：在已验证 M3 基线上启用 protocol v2、整数 `Send`、pending frame record 与确定性 Lua handler 分发的 M4 规格。
 - [custom-sync-v2-m5-design.md](docs/custom-sync-v2-m5-design.md)：将 V2 扩展到 protocol v3、2–4 peer full-mesh、群组 activation barrier、IPC ABI 4 与 group analyzer 的 M5 规格。
+- [custom-sync-v2-m5-fixed-design.md](docs/custom-sync-v2-m5-fixed-design.md)：M5-fixed 的玩家主体映射、protocol v4 与产品隔离设计；online-session 生命周期仍为独立研究项。
+- [custom-sync-v2-m5-fixed-prereq-validation.md](docs/custom-sync-v2-m5-fixed-prereq-validation.md)：独立 mapping/lifecycle probe 的 2/3/4 peer 实机门禁流程。
+- [issac-online-sync-design.md](docs/issac-online-sync-design.md)：将现有注入器重构为 Rust/GPUI 的 `IssacOnlineSync`，包含每秒多进程自动注入、x86 Helper、后台监控与 Windows 成功通知设计。
 - [isaac-sync-lua-api.md](docs/isaac-sync-lua-api.md)：面向 Mod 作者的当前 M5 Lua API 参考，以及 M6 派生 port 与浮点 payload 的迁移预览。
 - [custom-sync-runtime-analysis.md](docs/custom-sync-runtime-analysis.md)：当前运行实例的 RVA、Steam/EOS 后端证据、无断点注入探针、实际运行结果与动态验收条件。
 

@@ -290,10 +290,14 @@ bool ComputeManifestHash(const std::vector<ManifestEntry>& entries, Hash256& out
            Sha256(serialized.data(), serialized.size(), output);
 }
 
-bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids, std::uint16_t peer_count,
-                       Hash256& output) {
-    if (!sorted_steam_ids || peer_count < 2 || peer_count > kMaximumPeerCount) return false;
+bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids,
+                       const std::uint16_t* player_slots_in_game_order,
+                       std::uint16_t peer_count, Hash256& output) {
+    if (!sorted_steam_ids || !player_slots_in_game_order || peer_count < 2 ||
+        peer_count > kMaximumPeerCount) return false;
     std::vector<std::uint8_t> bytes;
+    static constexpr char domain[] = "IsaacSyncV2/M5-fixed/roster-v4";
+    bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
     AppendU16(bytes, peer_count);
     std::uint64_t previous = 0;
     for (std::uint16_t slot = 0; slot < peer_count; ++slot) {
@@ -302,6 +306,14 @@ bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids, std::uint16_t peer
         AppendU64(bytes, current);
         previous = current;
     }
+    std::uint32_t player_slot_mask = 0;
+    for (std::uint16_t player_index = 0; player_index < peer_count; ++player_index) {
+        const std::uint16_t slot = player_slots_in_game_order[player_index];
+        if (slot >= peer_count || (player_slot_mask & (1u << slot)) != 0) return false;
+        player_slot_mask |= 1u << slot;
+        AppendU16(bytes, slot);
+    }
+    if (player_slot_mask != (1u << peer_count) - 1u) return false;
     return Sha256(bytes.data(), bytes.size(), output);
 }
 
@@ -310,7 +322,7 @@ bool ComputePeerToken(const SessionId& session, std::uint64_t steam_id,
     output = 0;
     if (!steam_id) return false;
     std::vector<std::uint8_t> bytes;
-    static constexpr char domain[] = "IsaacSyncV2/M5/peer-token";
+    static constexpr char domain[] = "IsaacSyncV2/M5-fixed/peer-token";
     bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
     bytes.insert(bytes.end(), session.begin(), session.end());
     AppendU64(bytes, steam_id);

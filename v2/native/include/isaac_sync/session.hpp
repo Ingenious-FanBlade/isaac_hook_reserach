@@ -62,6 +62,7 @@ struct GroupSessionConfig {
     Hash256 roster_hash{};
     Hash256 manifest_hash{};
     std::array<std::uint64_t, kMaximumPeerCount> steam_ids{};
+    std::array<std::uint16_t, kMaximumPeerCount> player_slots_in_game_order{};
     std::uint16_t peer_count = 0;
     std::uint16_t local_slot = UINT16_MAX;
     std::uint32_t local_online_frame = 0;

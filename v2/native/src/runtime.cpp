@@ -32,10 +32,9 @@ namespace isaac_sync::v2::runtime
     constexpr std::uint64_t kLuaCleanupTimeoutMs = 5000;
     constexpr std::uint32_t kSmokeVersion = 1;
     constexpr std::uint16_t kSmokePort = 0x1201;
-    constexpr char kSmokeSyncId[] = "dev.isaacsync.v2.m5-multipeer-smoke";
+    constexpr char kSmokeSyncId[] = "dev.isaacsync.v2.m5-fixed-multipeer-smoke";
 
 
-    using FrameUpdateFn = std::uint32_t(__thiscall *)(void *);
     using DispatchFn = std::uint32_t(__thiscall *)(void *, std::uint32_t);
     using SteamContextInitFn = void *(__cdecl *)(void *);
     using SteamSendFn = bool(__thiscall *)(void *, std::uint64_t, const void *, std::uint32_t, int, int);
@@ -155,7 +154,7 @@ namespace isaac_sync::v2::runtime
     std::unique_ptr<RuntimeCallbacks> g_runtime_callbacks;
     std::unique_ptr<GroupSessionProtocolEngine> g_session;
 
-    extern "C" std::uint32_t __fastcall FrameUpdateHook(void *self, void *unused);
+    extern "C" bool __fastcall FrameUpdateHook(void *self, void *unused);
     extern "C" std::uint32_t __fastcall DispatchHook(void *self, void *unused,
                                                      std::uint32_t argument);
     void *__cdecl SteamContextInitHook(void *init_data);
@@ -166,6 +165,7 @@ namespace isaac_sync::v2::runtime
     int __cdecl LuaIsActive(void *state);
     int __cdecl LuaGetLocalSlot(void *state);
     int __cdecl LuaGetPeerCount(void *state);
+    int __cdecl LuaGetPlayerIndexForSlot(void *state);
     int __cdecl LuaSend(void *state);
     bool EnsureFrameStores(std::uint32_t frame);
 
@@ -191,6 +191,21 @@ namespace isaac_sync::v2::runtime
         if (!destination || !capacity)
             return;
         strncpy_s(destination, capacity, text ? text : "", _TRUNCATE);
+    }
+
+    void FormatAnonymousPlayerMapping(const GroupRoster &roster, char (&buffer)[128])
+    {
+        CopyText(buffer, sizeof(buffer), "M5-fixed roster");
+        for (std::uint16_t slot = 0; slot < roster.peer_count; ++slot)
+        {
+            const std::size_t used = std::strlen(buffer);
+            if (used >= sizeof(buffer) - 1)
+                return;
+            _snprintf_s(buffer + used, sizeof(buffer) - used, _TRUNCATE,
+                        slot == 0 ? " slot%u->player%u" : ", slot%u->player%u",
+                        static_cast<unsigned>(slot),
+                        static_cast<unsigned>(roster.player_index_by_slot[slot]));
+        }
     }
 
     std::uint64_t SessionToken(const SessionId &session)
@@ -360,7 +375,7 @@ namespace isaac_sync::v2::runtime
                                     : static_cast<std::uint32_t>(BackendKind::Unknown);
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::BackendMismatch,
                              "DORMANT：当前网络后端不受支持",
-                             "V2/M5 仅支持 backend 2 / SteamNetworking006");
+                             "V2/M5-fixed 仅支持 backend 2 / SteamNetworking006");
             return false;
         }
         g_shared->backend = static_cast<std::uint32_t>(BackendKind::Steam);
@@ -420,7 +435,7 @@ namespace isaac_sync::v2::runtime
                                         : ErrorCode::RosterShape;
             SetCompatibility(CompatibilityState::Unsupported, error,
                              "DORMANT：不支持当前玩家布局",
-                             "V2/M5 要求 2–4 个不同 SteamID64 且本地身份唯一匹配");
+                             "V2/M5-fixed 要求 2–4 个不同 SteamID64、本地身份唯一且玩家映射有效");
             return false;
         }
         const RosterStabilityResult stability =
@@ -446,7 +461,9 @@ namespace isaac_sync::v2::runtime
                              : "DORMANT：Steam group Ready；等待 Lua Start");
         if (roster_changed)
         {
-            PublishEvent(IpcEventType::Roster, "V2/M5 group roster 已冻结",
+            char mapping[128]{};
+            FormatAnonymousPlayerMapping(g_roster, mapping);
+            PublishEvent(IpcEventType::Roster, mapping,
                          g_roster.peer_count, g_roster.frozen_slot_mask);
         }
         return true;
@@ -989,8 +1006,10 @@ namespace isaac_sync::v2::runtime
                 std::uint64_t roster_hash_prefix = 0;
                 std::memcpy(&roster_hash_prefix, g_roster.roster_hash.data(),
                             sizeof(roster_hash_prefix));
+                char mapping[128]{};
+                FormatAnonymousPlayerMapping(g_roster, mapping);
                 PublishEvent(IpcEventType::GroupRosterFrozen,
-                             "M5 group roster frozen", roster_hash_prefix,
+                             mapping, roster_hash_prefix,
                              g_roster.frozen_slot_mask, 0,
                              SessionToken(g_session->Session()),
                              PeerTokenForSlot(g_local_slot), 0, 0,
@@ -1021,6 +1040,7 @@ namespace isaac_sync::v2::runtime
         config.manifest_hash = g_manifest_hash;
         config.roster_hash = g_roster.roster_hash;
         config.steam_ids = g_roster.steam_ids;
+        config.player_slots_in_game_order = g_roster.player_slots_in_game_order;
         config.peer_count = g_roster.peer_count;
         config.local_slot = g_roster.local_slot;
         config.local_online_frame = frame;
@@ -1056,7 +1076,7 @@ namespace isaac_sync::v2::runtime
                                                 ? "HELLO：coordinator 已发送正式 HELLO"
                                                 : "DISCOVERING：等待 coordinator HELLO");
         PublishSessionFlags();
-        PublishEvent(IpcEventType::SyncHandshake, "正式 V2/M5 group session 已启动",
+        PublishEvent(IpcEventType::SyncHandshake, "正式 V2/M5-fixed group session 已启动",
                      g_local_slot, frame, 0, SessionToken(g_session->Session()));
         return true;
     }
@@ -1295,7 +1315,7 @@ namespace isaac_sync::v2::runtime
                                             next_receive);
             g_retired_roster = g_roster;
             PublishEvent(IpcEventType::GroupSessionEnded,
-                         "M5 group session retired", g_roster.peer_count,
+                         "M5-fixed group session retired", g_roster.peer_count,
                          g_roster.frozen_slot_mask, 0,
                          SessionToken(g_session->Session()));
         }
@@ -1516,12 +1536,13 @@ namespace isaac_sync::v2::runtime
         {
             if (PushRawIsaacTable(state))
             {
-                g_lua_createtable(state, 0, 6);
+                g_lua_createtable(state, 0, 7);
                 RawSetFunction(state, "Register", &LuaRegister);
                 RawSetFunction(state, "Start", &LuaStart);
                 RawSetFunction(state, "IsActive", &LuaIsActive);
                 RawSetFunction(state, "GetLocalSlot", &LuaGetLocalSlot);
                 RawSetFunction(state, "GetPeerCount", &LuaGetPeerCount);
+                RawSetFunction(state, "GetPlayerIndexForSlot", &LuaGetPlayerIndexForSlot);
                 RawSetFunction(state, "Send", &LuaSend);
 
                 // Stack: globals, Isaac, Sync. Attach with rawset so a read-only
@@ -1542,7 +1563,7 @@ namespace isaac_sync::v2::runtime
         g_lua_state = state;
         if (g_shared)
             InterlockedOr(&g_shared->flags, IpcFlagLuaBound);
-        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync V2/M5 六项 API 已绑定");
+        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync V2/M5-fixed 七项 API 已绑定");
         return true;
     }
 
@@ -1666,6 +1687,35 @@ namespace isaac_sync::v2::runtime
         else
             g_lua_pushinteger(state, g_roster.peer_count);
         return 1;
+    }
+
+    int __cdecl LuaGetPlayerIndexForSlot(void *state)
+    {
+        if (!g_shared || state != g_lua_state ||
+            GetCurrentThreadId() != g_shared->main_thread_id)
+        {
+            return LuaError(state,
+                            "GetPlayerIndexForSlot must run on the bound main Lua state");
+        }
+        if (g_lua_gettop(state) != 1 || !g_lua_isinteger(state, 1))
+            return LuaError(state, "GetPlayerIndexForSlot expects one integer senderSlot");
+        int valid = 0;
+        const std::int64_t sender_slot = g_lua_tointegerx(state, 1, &valid);
+        if (!valid)
+            return LuaError(state, "GetPlayerIndexForSlot expects one integer senderSlot");
+        std::uint16_t player_index = UINT16_MAX;
+        switch (QueryPlayerIndexForSlot(g_roster, sender_slot, player_index))
+        {
+        case PlayerIndexQueryResult::Unavailable:
+            g_lua_pushnil(state);
+            return 1;
+        case PlayerIndexQueryResult::OutOfRange:
+            return LuaError(state, "senderSlot is outside the frozen roster");
+        case PlayerIndexQueryResult::Ready:
+            g_lua_pushinteger(state, player_index);
+            return 1;
+        }
+        return LuaError(state, "player mapping is unavailable");
     }
 
     int RejectLuaSend(void *state, ErrorCode error, const char *message,
@@ -1999,7 +2049,7 @@ namespace isaac_sync::v2::runtime
         return result;
     }
 
-    extern "C" std::uint32_t __fastcall FrameUpdateHook(void *self, void *)
+    extern "C" bool __fastcall FrameUpdateHook(void *self, void *)
     {
         EnterHook();
         const std::uint64_t now_ms = MonotonicMs();
@@ -2124,7 +2174,7 @@ namespace isaac_sync::v2::runtime
                                              static_cast<std::uint16_t>(remote_retired));
                             }
                             SetRuntimeState(RuntimeState::Active,
-                                             "ACTIVE：M5 all-slot ready gate 与确定性分发已启用");
+                                             "ACTIVE：M5-fixed all-slot ready gate 与确定性分发已启用");
                             PublishSessionFlags();
                         }
                         // The ready gate is required for every ACTIVE frame, not only
@@ -2180,41 +2230,45 @@ namespace isaac_sync::v2::runtime
             LeaveHook();
             return 0;
         }
-        const std::uint32_t result = g_frame_update(self);
+        const bool result = g_frame_update(self);
         const std::uint32_t after = ReadOnlineFrame(self);
         if (g_shared && after != UINT32_MAX)
         {
             InterlockedExchange(&g_shared->online_frame, static_cast<LONG>(after));
         }
-        if (dispatch_guard_prepared && result == 0)
+        const auto completed_guard = g_shared ? static_cast<DispatchGuardState>(
+            InterlockedCompareExchange(&g_shared->dispatch_guard_state, 0, 0))
+                                              : DispatchGuardState::Idle;
+        const FrameDispatchTransition transition = ClassifyFrameDispatchTransition(
+            result, completed_guard == DispatchGuardState::Dispatched);
+        if (dispatch_guard_prepared &&
+            transition == FrameDispatchTransition::BaseStalled)
         {
-            const auto guard = static_cast<DispatchGuardState>(
-                InterlockedCompareExchange(&g_shared->dispatch_guard_state, 0, 0));
-            if (guard == DispatchGuardState::Prepared)
+            if (completed_guard == DispatchGuardState::Prepared)
             {
                 InterlockedExchange(&g_shared->dispatch_guard_state,
                                     static_cast<LONG>(DispatchGuardState::Idle));
                 InterlockedExchange(&g_shared->dispatch_guard_frame, static_cast<LONG>(UINT32_MAX));
             }
-            else if (guard == DispatchGuardState::Dispatched)
-            {
-                InterlockedExchange(&g_shared->dispatch_guard_state,
-                                    static_cast<LONG>(DispatchGuardState::Failed));
-                FailRuntime(ErrorCode::DispatchStateViolation,
-                            "dispatch ran although base frame update did not advance", true);
-            }
         }
-        if (dispatch_guard_prepared && result != 0 && g_session &&
-            g_session->State() == RuntimeState::Active &&
-            static_cast<DispatchGuardState>(InterlockedCompareExchange(
-                &g_shared->dispatch_guard_state, 0, 0)) != DispatchGuardState::Dispatched)
+        else if (dispatch_guard_prepared &&
+                 transition == FrameDispatchTransition::DispatchDuringStall)
+        {
+            InterlockedExchange(&g_shared->dispatch_guard_state,
+                                static_cast<LONG>(DispatchGuardState::Failed));
+            FailRuntime(ErrorCode::DispatchStateViolation,
+                        "dispatch ran although base frame update did not advance", true);
+        }
+        if (dispatch_guard_prepared &&
+            transition == FrameDispatchTransition::DispatchMissing && g_session &&
+            g_session->State() == RuntimeState::Active)
         {
             InterlockedExchange(&g_shared->dispatch_guard_state,
                                 static_cast<LONG>(DispatchGuardState::Failed));
             FailRuntime(ErrorCode::DispatchStateViolation,
                         "successful frame update did not dispatch exactly once", true);
         }
-        if (g_session && g_session->State() == RuntimeState::Active && result != 0)
+        if (g_session && g_session->State() == RuntimeState::Active && result)
         {
             if (frame == UINT32_MAX || after != frame + 1u)
             {
@@ -2271,7 +2325,7 @@ namespace isaac_sync::v2::runtime
         {
             FreeLibraryAndExitThread(g_module, static_cast<DWORD>(ErrorCode::MappingMissing));
         }
-        SetRuntimeState(RuntimeState::Initializing, "正在验证 Isaac Sync V2/M5 运行环境");
+        SetRuntimeState(RuntimeState::Initializing, "正在验证 Isaac Sync V2/M5-fixed 运行环境");
         InterlockedExchange(&g_shared->compatibility_state,
                             static_cast<LONG>(CompatibilityState::Checking));
         InterlockedExchange(&g_shared->online_frame, static_cast<LONG>(UINT32_MAX));
@@ -2356,7 +2410,7 @@ namespace isaac_sync::v2::runtime
         SetCompatibility(CompatibilityState::WaitingForSteam, ErrorCode::None,
                          "DORMANT：等待 Steam 联机环境与 Lua Register/Start");
         SetRuntimeState(RuntimeState::Dormant,
-                        "DORMANT：V2/M5 已加载，未启动 sidecar");
+                        "DORMANT：V2/M5-fixed 已加载，未启动 sidecar");
         return 0;
     }
 
@@ -2447,11 +2501,11 @@ extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
     InterlockedExchange(&g_unloading, 0);
     PublishEvent(IpcEventType::HookRestored,
                  "frame/dispatch call、Lua pcall IAT 与 Steam context IAT 已恢复");
-    PublishEvent(IpcEventType::SyncSummary, "V2/M5 group session summary",
+    PublishEvent(IpcEventType::SyncSummary, "V2/M5-fixed group session summary",
                  static_cast<std::uint64_t>(g_shared->records_sent),
                  static_cast<std::uint64_t>(g_shared->records_received));
-    PublishEvent(IpcEventType::Shutdown, "Isaac Sync V2/M5 已安全卸载");
-    SetRuntimeState(RuntimeState::Unloaded, "Isaac Sync V2/M5 已卸载");
+    PublishEvent(IpcEventType::Shutdown, "Isaac Sync V2/M5-fixed 已安全卸载");
+    SetRuntimeState(RuntimeState::Unloaded, "Isaac Sync V2/M5-fixed 已卸载");
     InterlockedExchange(&g_unloading, 1);
     g_session.reset();
     g_runtime_callbacks.reset();

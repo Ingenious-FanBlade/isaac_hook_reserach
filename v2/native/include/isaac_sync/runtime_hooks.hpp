@@ -7,6 +7,27 @@
 
 namespace isaac_sync::v2::runtime {
 
+// The target routine returns a C++ bool in x86 AL.  EAX[31:8] is not part of
+// the ABI and may retain arbitrary data when AL is zero.
+using FrameUpdateFn = bool(__thiscall*)(void*);
+
+enum class FrameDispatchTransition : std::uint8_t {
+    BaseStalled,
+    BaseAdvanced,
+    DispatchDuringStall,
+    DispatchMissing,
+};
+
+constexpr FrameDispatchTransition ClassifyFrameDispatchTransition(
+    bool frame_update_succeeded, bool dispatch_completed) noexcept
+{
+    if (!frame_update_succeeded)
+        return dispatch_completed ? FrameDispatchTransition::DispatchDuringStall
+                                  : FrameDispatchTransition::BaseStalled;
+    return dispatch_completed ? FrameDispatchTransition::BaseAdvanced
+                              : FrameDispatchTransition::DispatchMissing;
+}
+
 struct CallPatch {
     std::uint8_t* call = nullptr;
     std::int32_t original_displacement = 0;

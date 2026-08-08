@@ -1,0 +1,7 @@
+<metadata>
+  <name>Isaac Sync V2 M5-fixed Prerequisite Probe</name>
+  <directory>isaac-sync-v2-m5-fixed-prereq-probe</directory>
+  <id>isaac-sync-v2-m5-fixed-prereq-probe</id>
+  <description>Read-only player identity and movement samples for the standalone mapping probe.</description>
+  <version>1.0</version>
+</metadata>

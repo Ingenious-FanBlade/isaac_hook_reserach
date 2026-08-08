@@ -1,0 +1,6 @@
+<metadata>
+  <name>Isaac Sync V2 M5-fixed Map Button Probe</name>
+  <directory>isaac-sync-v2-m5-fixed-map-button-probe</directory>
+  <id>isaac-sync-v2-m5-fixed-map-button-probe</id>
+  <description>Logs the frozen sender slot, Isaac player index, and CanFly value when ACTION_MAP is triggered.</description>
+</metadata>

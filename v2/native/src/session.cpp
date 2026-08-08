@@ -145,7 +145,9 @@ bool GroupSessionProtocolEngine::ValidateConfig(const GroupSessionConfig& config
         previous = config.steam_ids[slot];
     }
     Hash256 roster_hash{};
-    return ComputeRosterHash(config.steam_ids.data(), config.peer_count, roster_hash) &&
+    return ComputeRosterHash(config.steam_ids.data(),
+                             config.player_slots_in_game_order.data(),
+                             config.peer_count, roster_hash) &&
            roster_hash == config.roster_hash;
 }
 
@@ -273,13 +275,15 @@ bool GroupSessionProtocolEngine::ComputeHandshakeHash(std::uint32_t activation_f
                                                       Hash256& output) const {
     if (!activation_frame || !session_bound_) return false;
     std::vector<std::uint8_t> bytes;
-    static constexpr char domain[] = "IsaacSyncV2/M5/handshake-v3";
+    static constexpr char domain[] = "IsaacSyncV2/M5-fixed/handshake-v4";
     bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
     AppendU16(bytes, kProtocolVersion);
     bytes.insert(bytes.end(), session_.begin(), session_.end());
     AppendU16(bytes, config_.peer_count);
     for (std::uint16_t slot = 0; slot < config_.peer_count; ++slot)
         AppendU64(bytes, config_.steam_ids[slot]);
+    for (std::uint16_t player_index = 0; player_index < config_.peer_count; ++player_index)
+        AppendU16(bytes, config_.player_slots_in_game_order[player_index]);
     bytes.insert(bytes.end(), config_.build_hash.begin(), config_.build_hash.end());
     bytes.insert(bytes.end(), config_.manifest_hash.begin(), config_.manifest_hash.end());
     AppendU32(bytes, activation_frame);

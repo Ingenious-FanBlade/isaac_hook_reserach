@@ -10,7 +10,7 @@
 
 namespace isaac_sync::v2 {
 
-constexpr std::uint16_t kProtocolVersion = 3;
+constexpr std::uint16_t kProtocolVersion = 4;
 constexpr std::uint8_t kCustomChannel = 0xFD;
 constexpr std::uint16_t kLeadFrames = 12;
 constexpr std::uint16_t kMaxBatchRecords = 16;
@@ -169,8 +169,9 @@ bool CanonicalizeManifest(const std::vector<ManifestEntry>& entries,
                           std::vector<std::uint8_t>& serialized, std::string& error);
 bool ComputeManifestHash(const std::vector<ManifestEntry>& entries, Hash256& output,
                          std::string& error);
-bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids, std::uint16_t peer_count,
-                       Hash256& output);
+bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids,
+                       const std::uint16_t* player_slots_in_game_order,
+                       std::uint16_t peer_count, Hash256& output);
 bool ComputePeerToken(const SessionId& session, std::uint64_t steam_id,
                       std::uint64_t& output);
 

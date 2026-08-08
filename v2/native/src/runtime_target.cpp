@@ -150,9 +150,9 @@ bool ComputeBuildFingerprint(Hash256& output)
     AppendU16(bytes, kMaximumPeerCount);
     AppendU16(bytes, kFullMeshTopologyId);
     AppendU32(bytes, kRequiredCapabilities);
-    constexpr char product[] = "IsaacSyncV2-M5";
+    constexpr char product[] = "IsaacSyncV2-M5-fixed";
     bytes.insert(bytes.end(), product, product + sizeof(product) - 1);
-    constexpr char implementation_revision[] = "activate-commit-single-shot-r1";
+    constexpr char implementation_revision[] = "player-mapping-v4-r1";
     bytes.insert(bytes.end(), implementation_revision,
                  implementation_revision + sizeof(implementation_revision) - 1);
     constexpr std::uint32_t critical_rvas[] = {

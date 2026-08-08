@@ -1,0 +1,6 @@
+<metadata>
+  <name>Isaac Sync V2 M5-fixed Multi-Peer Smoke</name>
+  <directory>isaac-sync-v2-m5-fixed-multipeer-smoke</directory>
+  <id>isaac-sync-v2-m5-fixed-multipeer-smoke</id>
+  <description>Exercises protocol v4 player mapping and deterministic 2-4 peer dispatch.</description>
+</metadata>

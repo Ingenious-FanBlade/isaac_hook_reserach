@@ -8,10 +8,10 @@
 
 namespace isaac_sync::v2 {
 
-constexpr std::uint32_t kIpcMagic = 0x354D5349u; // ISM5
+constexpr std::uint32_t kIpcMagic = 0x464D5349u; // ISMF
 constexpr std::uint32_t kIpcAbiVersion = 4;
 constexpr std::uint32_t kIpcEventCapacity = 8192;
-constexpr wchar_t kIpcMappingPrefix[] = L"Local\\IsaacSyncV2.M5.";
+constexpr wchar_t kIpcMappingPrefix[] = L"Local\\IsaacSyncV2.M5Fixed.";
 
 enum class RuntimeState : LONG {
     Empty = 0,

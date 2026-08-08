@@ -24,13 +24,13 @@ M6 是独立发布里程碑，不是 M5 的兼容模式。M4/M5 的 wire、IPC�
 | 游戏与网络 | 已验证 x86 `isaac-ng.exe`、Steam backend `2`、2–4 个 Steam peer、每 peer 一个玩家 |
 | transport | `SteamNetworking006`、可靠模式 `2`、channel `0xFD`；不修改 Steam 虚表或原版 channel `0` |
 | topology | M5 full mesh；slot 0 只协调群组握手，不中继其它 slot 的 FRAME_BATCH |
-| protocol | version `4`、magic `ISCS`；生产 decoder 不接受 protocol v1/v2/v3 |
+| protocol | version `5`、magic `ISCS`；生产 decoder 不接受 protocol v1/v2/v3/v4 |
 | IPC | ABI `5`、magic `ISM6`、映射 `Local\\IsaacSyncV2.M6.<pid>` |
 | Lua payload | 每个 sender slot/frame 最多一个 `Int32` 或 `Float64` operation |
 
-M6 与 M5 继续使用相同 Steam channel，因此所有端必须在进入联机前部署字节相同的 M6 Release DLL 与 Mod。收到 protocol v1/v2/v3、未知 protocol、错误 record size、未知 payload kind、不同 build/manifest/roster/capability 或 M5 packet 时必须 fail closed；不得协商整数降级、忽略浮点字段或让部分 peer 继续 ACTIVE。
+M6 与 M5/M5-fixed 继续使用相同 Steam channel，因此所有端必须在进入联机前部署字节相同的 M6 Release DLL 与 Mod。收到 protocol v1/v2/v3/v4、未知 protocol、错误 record size、未知 payload kind、不同 build/manifest/roster/capability 或旧版本 packet 时必须 fail closed；不得协商整数降级、忽略浮点字段或让部分 peer 继续 ACTIVE。
 
-build fingerprint 与 handshake hash 必须纳入产品标识 `IsaacSyncV2-M6`、protocol `4`、IPC ABI `5`、channel `0xFD`、`CustomFrameOpV2` size `16`、payload kind mask、最大 wire packet `312`、最大 peer 数 `4`、full-mesh topology ID、Hook build/callsite 信息和 required capability mask。v1/v2/v3 golden vectors 只作为 decoder 回归数据保留，生产 decoder 对它们固定返回 version failure。
+build fingerprint 与 handshake hash 必须纳入产品标识 `IsaacSyncV2-M6`、protocol `5`、IPC ABI `5`、channel `0xFD`、`CustomFrameOpV2` size `16`、payload kind mask、最大 wire packet `312`、最大 peer 数 `4`、full-mesh topology ID、Hook build/callsite 信息和 required capability mask。v1/v2/v3/v4 golden vectors 只作为 decoder 回归数据保留，生产 decoder 对它们固定返回 version failure。
 
 ## `syncId` 派生 Port
 
@@ -97,7 +97,7 @@ repeat entryCount times:
 
 对以上精确字节做 SHA-256。`Start` 必须在 `manifestInvalid == false` 且至少有一个条目时才能冻结 manifest。正常新局继续保留冻结 manifest、handler refs、派生 port 和 Start 意图。
 
-## Protocol v4 Wire 契约
+## Protocol v5 Wire 契约
 
 M6 保持以下控制结构及其既有字段语义不变：
 
@@ -128,7 +128,7 @@ struct CustomFrameOpV2 {
 48-byte header + 8-byte prefix + 16 * 16-byte record = 312 bytes
 ```
 
-既有 512-byte `PacketBuffer` 足够容纳该上限。`FrameBatchPrefixV1.record_size` 在 protocol v4 中必须精确为 `16`；M5 的 `8` 或其它值一律拒绝。message kind、`SenderCommitted` flag、控制包零 flags、逐有向链路 sequence 和 CRC coverage 保持 M5。
+既有 512-byte `PacketBuffer` 足够容纳该上限。`FrameBatchPrefixV1.record_size` 在 protocol v5 中必须精确为 `16`；M5 的 `8` 或其它值一律拒绝。message kind、`SenderCommitted` flag、控制包零 flags、逐有向链路 sequence 和 CRC coverage 保持 M5。
 
 required capabilities 在 M5 三个 bit 后追加：
 
@@ -139,7 +139,7 @@ bit 2  SenderCommittedFrameBatch
 bit 3  TypedNumericPayload
 ```
 
-required mask 固定为 `0b1111`。握手域改为 `IsaacSyncV2/M6/handshake-v4`；M5 handshake 的字段顺序保持不变，protocol、build hash、manifest hash和 capability mask 的变化完成版本隔离。peer token 域改为 `IsaacSyncV2/M6/peer-token`，roster hash 算法保持 M5。
+required mask 固定为 `0b1111`。握手域改为 `IsaacSyncV2/M6/handshake-v5`；M5 handshake 的字段顺序保持不变，protocol、build hash、manifest hash和 capability mask 的变化完成版本隔离。peer token 域改为 `IsaacSyncV2/M6/peer-token`，roster hash 算法保持 M5。
 
 ## Typed Payload 规范
 
@@ -177,7 +177,7 @@ Float64 使用 IEEE-754 binary64：sign 1 bit、exponent 11 bits、fraction 52 b
 - 位模式 `0x8000000000000000` 的负零；
 - 任何未知 kind 或非零 reserved。
 
-本地 Lua `-0.0` 在 queue 前规范化为 `+0.0` 并正常发送。远端 decoder 不做修复：收到负零 wire 表示发送端违反 protocol v4，必须以 `FramePayloadInvalid` 拒绝整个 packet。这样一个数值只有一种合法 wire 表示。
+本地 Lua `-0.0` 在 queue 前规范化为 `+0.0` 并正常发送。远端 decoder 不做修复：收到负零 wire 表示发送端违反 protocol v5，必须以 `FramePayloadInvalid` 拒绝整个 packet。这样一个数值只有一种合法 wire 表示。
 
 ### Batch、FrameStore 与相等性
 
@@ -332,7 +332,7 @@ Mod 不读取本地时间或 RNG，不创建实体、不修改房间/角色/存�
 
 ### Native.Tests 与协议模拟
 
-- 保留 protocol v1/v2/v3 golden vectors，新增 protocol v4 header、capability、handshake、Int32、Float64、no-op 和最大 312-byte FRAME_BATCH golden vectors；生产 decoder 对 v1/v2/v3 fail closed。
+- 保留 protocol v1/v2/v3/v4 golden vectors，新增 protocol v5 header、capability、handshake、Int32、Float64、no-op 和最大 312-byte FRAME_BATCH golden vectors；生产 decoder 对 v1/v2/v3/v4 fail closed。
 - port hash锁定 ASCII、非 ASCII UTF-8、长度边界和固定输出；验证 version 不影响 port、结果永不为零、NUL/非法 UTF-8 拒绝，并保存一对固定 `uint16` 碰撞 syncId 作为回归向量。
 - manifest 覆盖派生 port 排序/hash、重复 syncId、不同 ID 碰撞、碰撞后 `Start` 粘性失败、Lua state 重建清除，以及不同注册顺序得到相同 fail-closed 结果。
 - typed record 覆盖 `INT32_MIN/MAX`、负数高位为零、正负有限 Float64、正零、最小/最大次正规、最小/最大正规值和精确 `.5`；本地 `-0.0` 规范化为正零。
@@ -351,7 +351,7 @@ Mod 不读取本地时间或 RNG，不创建实体、不修改房间/角色/存�
 ### 构建与真实联机
 
 1. 构建 Debug/Release Win32 Native.Tests 与 Injector `--self-test`，确认零 warning/error，三个交付文件只进入 `out/M6/<Configuration>`，M4/M5 产物不被覆盖。
-2. 分别执行 2、3、4 peer 会话，全部部署相同 M6 Release DLL 与 typed smoke Mod；确认 protocol 4、ABI 5、派生 port、manifest、roster、slot、session 和 activation 在所有端一致。
+2. 分别执行 2、3、4 peer 会话，全部部署相同 M6 Release DLL 与 typed smoke Mod；确认 protocol 5、ABI 5、派生 port、manifest、roster、slot、session 和 activation 在所有端一致。
 3. 每组连续运行至少 3000 ACTIVE frame；每个 sender slot 至少成功分发 1000 条 Int32 和 1000 条 Float64 operation，所有端对每个 sender 的 Lua type、ordinal、port、kind 和 bits 无 gap、重复或差异。
 4. 在每一个 endpoint 分别执行三次 250 ms receive delay。stall 期间 frame、typed batch、每条有向 sequence 和 dispatch 不得重复；恢复后从同一 frame 与相同 payload bits 继续。
 5. 分别让非协调 participant 和 slot 0 退出；其余端结束整个 session，不选举或缩容。在真正的新 manager/frame baseline 下复用冻结 manifest 与派生 port 建立新 session，并按旧 session tombstone 丢弃迟到 M6 包。

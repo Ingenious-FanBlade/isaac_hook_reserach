@@ -1,0 +1,22 @@
+[package]
+name = "issac-online-sync"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "issac-online-sync"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+issac-online-sync-core = { path = "../issac-online-sync-core" }
+raw-window-handle.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+windows.workspace = true

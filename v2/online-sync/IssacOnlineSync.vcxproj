@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|Win32"><Configuration>Debug</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|Win32"><Configuration>Release</Configuration><Platform>Win32</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <Keyword>MakeFileProj</Keyword>
+    <ProjectGuid>{D362E8D4-5A36-4FB9-B4AA-802C00884B19}</ProjectGuid>
+    <RootNamespace>IssacOnlineSync</RootNamespace>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'" Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType><UseDebugLibraries>true</UseDebugLibraries><PlatformToolset>v143</PlatformToolset>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'" Label="Configuration">
+    <ConfigurationType>Makefile</ConfigurationType><UseDebugLibraries>false</UseDebugLibraries><PlatformToolset>v143</PlatformToolset>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <NMakeBuildCommandLine>pwsh.exe -NoProfile -File "$(ProjectDir)build.ps1" -Configuration $(Configuration)</NMakeBuildCommandLine>
+    <NMakeReBuildCommandLine>pwsh.exe -NoProfile -File "$(ProjectDir)build.ps1" -Clean -Configuration $(Configuration) &amp;&amp; pwsh.exe -NoProfile -File "$(ProjectDir)build.ps1" -Configuration $(Configuration)</NMakeReBuildCommandLine>
+    <NMakeCleanCommandLine>pwsh.exe -NoProfile -File "$(ProjectDir)build.ps1" -Clean -Configuration $(Configuration)</NMakeCleanCommandLine>
+    <NMakeOutput>$(MSBuildThisFileDirectory)..\..\out\M5-fixed\$(Configuration)\IssacOnlineSync.exe;$(MSBuildThisFileDirectory)..\..\out\M5-fixed\$(Configuration)\IssacOnlineSync.Helper.x86.exe</NMakeOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="Cargo.toml" /><None Include="Cargo.lock" /><None Include="rust-toolchain.toml" /><None Include="build.ps1" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

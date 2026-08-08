@@ -22,7 +22,9 @@ bool GroupRoster::operator==(const GroupRoster& other) const
         return false;
     for (std::uint16_t slot = 0; slot < peer_count; ++slot)
     {
-        if (steam_ids[slot] != other.steam_ids[slot])
+        if (steam_ids[slot] != other.steam_ids[slot] ||
+            player_slots_in_game_order[slot] != other.player_slots_in_game_order[slot] ||
+            player_index_by_slot[slot] != other.player_index_by_slot[slot])
             return false;
     }
     return true;
@@ -119,10 +121,12 @@ RosterReadResult CanonicalizeGroupRoster(const std::uint64_t* ids, std::size_t c
         return RosterReadResult::TooMany;
     if (!ids || !local_id)
         return RosterReadResult::Invalid;
+    std::array<std::uint64_t, kMaximumPeerCount> raw_ids{};
     for (std::size_t index = 0; index < count; ++index)
     {
         if (!ids[index])
             return RosterReadResult::Invalid;
+        raw_ids[index] = ids[index];
         roster.steam_ids[index] = ids[index];
     }
     std::sort(roster.steam_ids.begin(), roster.steam_ids.begin() + count);
@@ -139,9 +143,30 @@ RosterReadResult CanonicalizeGroupRoster(const std::uint64_t* ids, std::size_t c
     }
     if (local_count != 1)
         return RosterReadResult::LocalMismatch;
+    roster.player_slots_in_game_order.fill(UINT16_MAX);
+    roster.player_index_by_slot.fill(UINT16_MAX);
+    std::uint32_t player_slot_mask = 0;
+    for (std::size_t player_index = 0; player_index < count; ++player_index)
+    {
+        const auto found = std::lower_bound(roster.steam_ids.begin(),
+                                            roster.steam_ids.begin() + count,
+                                            raw_ids[player_index]);
+        if (found == roster.steam_ids.begin() + count || *found != raw_ids[player_index])
+            return RosterReadResult::Invalid;
+        const auto slot = static_cast<std::uint16_t>(found - roster.steam_ids.begin());
+        if (slot >= count || (player_slot_mask & (1u << slot)) != 0 ||
+            roster.player_index_by_slot[slot] != UINT16_MAX)
+            return RosterReadResult::Invalid;
+        roster.player_slots_in_game_order[player_index] = slot;
+        roster.player_index_by_slot[slot] = static_cast<std::uint16_t>(player_index);
+        player_slot_mask |= 1u << slot;
+    }
+    if (player_slot_mask != (1u << count) - 1u)
+        return RosterReadResult::Invalid;
     roster.peer_count = static_cast<std::uint16_t>(count);
     roster.frozen_slot_mask = (1u << roster.peer_count) - 1u;
-    if (!ComputeRosterHash(roster.steam_ids.data(), roster.peer_count, roster.roster_hash))
+    if (!ComputeRosterHash(roster.steam_ids.data(), roster.player_slots_in_game_order.data(),
+                           roster.peer_count, roster.roster_hash))
         return RosterReadResult::Invalid;
     return RosterReadResult::Ready;
 }
@@ -183,6 +208,22 @@ RosterReadResult ReadGroupSteamRoster(void* sync_manager, std::uint64_t local_id
     {
         return RosterReadResult::Waiting;
     }
+}
+
+PlayerIndexQueryResult QueryPlayerIndexForSlot(const GroupRoster& roster,
+                                               std::int64_t sender_slot,
+                                               std::uint16_t& player_index)
+{
+    player_index = UINT16_MAX;
+    if (roster.peer_count < 2 || roster.peer_count > kMaximumPeerCount)
+        return PlayerIndexQueryResult::Unavailable;
+    if (sender_slot < 0 || sender_slot >= roster.peer_count)
+        return PlayerIndexQueryResult::OutOfRange;
+    const auto index = roster.player_index_by_slot[static_cast<std::size_t>(sender_slot)];
+    if (index >= roster.peer_count)
+        return PlayerIndexQueryResult::Unavailable;
+    player_index = index;
+    return PlayerIndexQueryResult::Ready;
 }
 
 } // namespace isaac_sync::v2::runtime

@@ -10,7 +10,7 @@
 namespace isaac_probe {
 
 constexpr std::uint32_t kSharedMagic = 0x50535949u; // IYSP
-constexpr std::uint32_t kSharedVersion = 5;
+constexpr std::uint32_t kSharedVersion = 6;
 constexpr std::uint32_t kEventCapacity = 4096;
 constexpr std::uint32_t kCustomChannel = 0xFD;
 constexpr wchar_t kMappingPrefix[] = L"Local\\IsaacSyncProbe.";
@@ -18,6 +18,18 @@ constexpr wchar_t kMappingPrefix[] = L"Local\\IsaacSyncProbe.";
 enum class ProbeMode : std::uint32_t {
     Passive = 0,
     Active = 1,
+    Mapping = 2,
+};
+
+enum class DiagnosticStage : LONG {
+    Unspecified = 0,
+    SinglePlayer = 1,
+    OnlineLobbySolo = 2,
+    OnlineRosterStable = 3,
+    TemporaryDisconnect = 4,
+    Recovered = 5,
+    ReturnMenu = 6,
+    NewOnlineGame = 7,
 };
 
 enum class ProbeState : LONG {
@@ -102,6 +114,10 @@ enum class EventType : std::uint32_t {
     SidecarReject = 34,
     ActiveSummary = 35,
     ActiveDisarmed = 36,
+    MappingRoster = 40,
+    MappingDevice = 41,
+    MappingLuaPlayer = 42,
+    LifecycleSignal = 43,
 };
 
 #pragma pack(push, 8)
@@ -174,6 +190,7 @@ struct alignas(8) SharedProbeBuffer {
     std::uint32_t process_id;
     std::uint32_t mode;
     std::uint32_t module_base;
+    volatile LONG diagnostic_stage;
     volatile LONG state;
     volatile LONG64 write_sequence;
     volatile LONG64 overwritten_events;
@@ -222,6 +239,24 @@ inline const char* EventTypeName(EventType type) {
     case EventType::SidecarReject: return "sidecar_reject";
     case EventType::ActiveSummary: return "active_summary";
     case EventType::ActiveDisarmed: return "active_disarmed";
+    case EventType::MappingRoster: return "mapping_roster";
+    case EventType::MappingDevice: return "mapping_device";
+    case EventType::MappingLuaPlayer: return "mapping_lua_player";
+    case EventType::LifecycleSignal: return "lifecycle_signal";
+    default: return "unknown";
+    }
+}
+
+inline const char* DiagnosticStageName(DiagnosticStage stage) {
+    switch (stage) {
+    case DiagnosticStage::Unspecified: return "unspecified";
+    case DiagnosticStage::SinglePlayer: return "single_player";
+    case DiagnosticStage::OnlineLobbySolo: return "online_lobby_solo";
+    case DiagnosticStage::OnlineRosterStable: return "online_roster_stable";
+    case DiagnosticStage::TemporaryDisconnect: return "temporary_disconnect";
+    case DiagnosticStage::Recovered: return "recovered";
+    case DiagnosticStage::ReturnMenu: return "return_menu";
+    case DiagnosticStage::NewOnlineGame: return "new_online_game";
     default: return "unknown";
     }
 }
