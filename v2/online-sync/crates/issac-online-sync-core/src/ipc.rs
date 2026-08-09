@@ -2,10 +2,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{Ordering, fence};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Local;
+use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -15,17 +17,19 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::PCWSTR;
 
+use crate::{NativeErrorCode, TypedPayload, TypedPayloadError};
+
 #[derive(Clone, Copy, Debug)]
 pub struct IpcLayout;
 
 impl IpcLayout {
-    pub const MAGIC: u32 = 0x464d_5349;
-    pub const ABI_VERSION: u32 = 4;
-    pub const SHARED_SIZE: usize = 1_901_648;
+    pub const MAGIC: u32 = 0x364d_5349;
+    pub const ABI_VERSION: u32 = 5;
+    pub const SHARED_SIZE: usize = 1_967_200;
     pub const EVENT_CAPACITY: i64 = 8_192;
-    pub const EVENT_OFFSET: usize = 1_104;
-    pub const EVENT_SIZE: usize = 232;
-    pub const MAPPING_PREFIX: &'static str = r"Local\IsaacSyncV2.M5Fixed.";
+    pub const EVENT_OFFSET: usize = 1_120;
+    pub const EVENT_SIZE: usize = 240;
+    pub const MAPPING_PREFIX: &'static str = r"Local\IsaacSyncV2.M6.";
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -161,7 +165,7 @@ impl TestCommandResult {
 pub struct IpcSnapshot {
     pub runtime: RuntimeState,
     pub compatibility: CompatibilityState,
-    pub error_code: i32,
+    pub error_code: NativeErrorCode,
     pub backend: BackendKind,
     pub online_frame: u32,
     pub flags: u32,
@@ -204,14 +208,15 @@ pub struct IpcSnapshot {
     pub non_empty_received: i64,
     pub dispatch_failures: i64,
     pub last_send_target: u32,
-    pub last_send_reject_error: i32,
+    pub last_send_reject_error: NativeErrorCode,
     pub dispatch_guard_frame: u32,
     pub dispatch_guard: DispatchGuardState,
     pub last_dispatch_frame: u32,
     pub last_dispatch_slot: u32,
     pub last_dispatch_port: u16,
     pub last_dispatch_opcode: u16,
-    pub last_dispatch_payload: i32,
+    pub last_dispatch_legacy_payload: i32,
+    pub last_dispatch_payload: TypedPayload,
     pub peer_count: u32,
     pub local_slot: u32,
     pub coordinator_slot: u32,
@@ -228,34 +233,62 @@ pub struct IpcSnapshot {
     pub fanout_retry_count: i64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IpcEventRecord {
     pub sequence: i64,
     pub qpc: i64,
     pub event_type: u32,
     pub state: u32,
-    pub error: u32,
+    pub error: NativeErrorCode,
     pub online_frame: u32,
     pub message_sequence: u64,
     pub session_token: u64,
     pub peer_token: u64,
-    #[serde(rename = "frameFirst")]
     pub value0: u64,
-    #[serde(rename = "packetBytes")]
     pub value1: u64,
     pub crc32: u32,
-    #[serde(rename = "messageKind")]
     pub kind: u16,
-    #[serde(rename = "recordCount")]
     pub count: u16,
     pub operation_frame: u32,
     pub sender_slot: u32,
     pub recipient_slot: u32,
     pub port: u16,
     pub opcode: u16,
-    pub payload: i32,
+    pub payload: TypedPayload,
     pub message: String,
+}
+
+impl Serialize for IpcEventRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut state = serializer.serialize_struct("IpcEventRecord", 23)?;
+        state.serialize_field("sequence", &self.sequence)?;
+        state.serialize_field("qpc", &self.qpc)?;
+        state.serialize_field("eventType", &self.event_type)?;
+        state.serialize_field("state", &self.state)?;
+        state.serialize_field("error", &(self.error.value() as u32))?;
+        state.serialize_field("onlineFrame", &self.online_frame)?;
+        state.serialize_field("messageSequence", &self.message_sequence)?;
+        state.serialize_field("sessionToken", &self.session_token)?;
+        state.serialize_field("peerToken", &self.peer_token)?;
+        state.serialize_field("frameFirst", &self.value0)?;
+        state.serialize_field("packetBytes", &self.value1)?;
+        state.serialize_field("crc32", &self.crc32)?;
+        state.serialize_field("messageKind", &self.kind)?;
+        state.serialize_field("recordCount", &self.count)?;
+        state.serialize_field("operationFrame", &self.operation_frame)?;
+        state.serialize_field("senderSlot", &self.sender_slot)?;
+        state.serialize_field("recipientSlot", &self.recipient_slot)?;
+        state.serialize_field("port", &self.port)?;
+        state.serialize_field("opcode", &self.opcode)?;
+        state.serialize_field("payloadKind", &(self.payload.kind() as u32))?;
+        state.serialize_field("payloadBits", &self.payload.bits_hex())?;
+        state.serialize_field("payload", &self.payload.json_value())?;
+        state.serialize_field("message", &self.message)?;
+        state.end()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -264,10 +297,16 @@ pub enum IpcError {
     Win32(#[from] windows::core::Error),
     #[error("IPC 文件操作失败：{0}")]
     Io(#[from] std::io::Error),
-    #[error("共享内存不是 protocol 4 / IPC ABI 4。")]
+    #[error("共享内存不是 protocol 5 / IPC ABI 5。")]
     HeaderMismatch,
     #[error("IPC 字段 {0} 使用未知枚举值 {1}。")]
     InvalidEnum(&'static str, i32),
+    #[error("IPC 使用未知 M6 Native 错误码 {0}。")]
+    InvalidErrorCode(i32),
+    #[error("IPC M6 reserved 字段 {0} 必须为零。")]
+    NonZeroReserved(&'static str),
+    #[error("IPC typed payload 无效：{0}")]
+    TypedPayload(#[from] TypedPayloadError),
     #[error("IPC offset 越界。")]
     OutOfBounds,
     #[error("延迟必须在 1–1000 ms。")]
@@ -414,10 +453,20 @@ impl IpcMapping {
 
     pub fn read_snapshot(&self) -> Result<IpcSnapshot, IpcError> {
         self.validate_header()?;
+        let error_code_value = self.i32(24)?;
+        let error_code = NativeErrorCode::try_from(error_code_value)
+            .map_err(|_| IpcError::InvalidErrorCode(error_code_value))?;
+        let last_send_reject_value = self.i32(836)?;
+        let last_send_reject_error = NativeErrorCode::try_from(last_send_reject_value)
+            .map_err(|_| IpcError::InvalidErrorCode(last_send_reject_value))?;
+        if self.u32(1_108)? != 0 {
+            return Err(IpcError::NonZeroReserved("snapshot.reserved_m6"));
+        }
+        let last_dispatch_payload = TypedPayload::decode(self.u32(1_104)?, self.u64(1_112)?)?;
         let snapshot = IpcSnapshot {
             runtime: RuntimeState::from_i32(self.i32(16)?)?,
             compatibility: CompatibilityState::from_i32(self.i32(20)?)?,
-            error_code: self.i32(24)?,
+            error_code,
             backend: BackendKind::from_u32(self.u32(28)?)?,
             online_frame: self.u32(32)?,
             flags: self.u32(36)?,
@@ -460,14 +509,15 @@ impl IpcMapping {
             non_empty_received: self.i64(816)?,
             dispatch_failures: self.i64(824)?,
             last_send_target: self.u32(832)?,
-            last_send_reject_error: self.i32(836)?,
+            last_send_reject_error,
             dispatch_guard_frame: self.u32(840)?,
             dispatch_guard: DispatchGuardState::from_i32(self.i32(844)?)?,
             last_dispatch_frame: self.u32(848)?,
             last_dispatch_slot: self.u32(852)?,
             last_dispatch_port: self.u16(856)?,
             last_dispatch_opcode: self.u16(858)?,
-            last_dispatch_payload: self.i32(860)?,
+            last_dispatch_legacy_payload: self.i32(860)?,
+            last_dispatch_payload,
             peer_count: self.u32(864)?,
             local_slot: self.u32(868)?,
             coordinator_slot: self.u32(872)?,
@@ -490,7 +540,7 @@ impl IpcMapping {
     pub fn into_session(self, log_directory: &Path) -> Result<IpcSession, IpcError> {
         std::fs::create_dir_all(log_directory)?;
         let name = format!(
-            "isaac-sync-v2-m5-fixed-{}-{}.jsonl",
+            "isaac-sync-v2-m6-{}-{}.jsonl",
             self.process_id,
             Local::now().format("%Y%m%d-%H%M%S-%3f")
         );
@@ -692,12 +742,23 @@ impl IpcSession {
             if published != self.next_sequence {
                 break;
             }
+            fence(Ordering::Acquire);
+            let error_value = self.mapping.u32(offset + 24)?;
+            let error = NativeErrorCode::try_from(error_value)
+                .map_err(|_| IpcError::InvalidErrorCode(error_value as i32))?;
+            if self.mapping.u32(offset + 100)? != 0 {
+                return Err(IpcError::NonZeroReserved("event.reserved_m6"));
+            }
+            let payload = TypedPayload::decode(
+                self.mapping.u32(offset + 96)?,
+                self.mapping.u64(offset + 104)?,
+            )?;
             let record = IpcEventRecord {
                 sequence: published,
                 qpc: self.mapping.i64(offset + 8)?,
                 event_type: self.mapping.u32(offset + 16)?,
                 state: self.mapping.u32(offset + 20)?,
-                error: self.mapping.u32(offset + 24)?,
+                error,
                 online_frame: self.mapping.u32(offset + 28)?,
                 message_sequence: self.mapping.u64(offset + 32)?,
                 session_token: self.mapping.u64(offset + 40)?,
@@ -712,9 +773,10 @@ impl IpcSession {
                 recipient_slot: self.mapping.u32(offset + 88)?,
                 port: self.mapping.u16(offset + 92)?,
                 opcode: self.mapping.u16(offset + 94)?,
-                payload: self.mapping.i32(offset + 96)?,
-                message: self.mapping.utf8(offset + 100, 128)?,
+                payload,
+                message: self.mapping.utf8(offset + 112, 128)?,
             };
+            fence(Ordering::Acquire);
             if self.mapping.i64(offset)? != published {
                 break;
             }
@@ -742,14 +804,19 @@ mod tests {
 
     #[test]
     fn abi_constants_and_empty_snapshot_match_native() {
-        assert_eq!(IpcLayout::MAGIC, 0x464d_5349);
-        assert_eq!(IpcLayout::SHARED_SIZE, 1_901_648);
-        assert_eq!(IpcLayout::EVENT_OFFSET, 1_104);
-        assert_eq!(IpcLayout::EVENT_SIZE, 232);
+        assert_eq!(IpcLayout::MAGIC, 0x364d_5349);
+        assert_eq!(IpcLayout::ABI_VERSION, 5);
+        assert_eq!(IpcLayout::SHARED_SIZE, 1_967_200);
+        assert_eq!(IpcLayout::EVENT_OFFSET, 1_120);
+        assert_eq!(IpcLayout::EVENT_SIZE, 240);
+        assert_eq!(IpcLayout::EVENT_CAPACITY, 8_192);
+        assert_eq!(IpcLayout::MAPPING_PREFIX, r"Local\IsaacSyncV2.M6.");
         let pid = std::process::id().wrapping_add(50_000);
         let mapping = IpcMapping::create(pid).unwrap();
         let snapshot = mapping.read_snapshot().unwrap();
         assert_eq!(snapshot.runtime, RuntimeState::Empty);
+        assert_eq!(snapshot.error_code, NativeErrorCode::None);
+        assert_eq!(snapshot.last_dispatch_payload, TypedPayload::none());
         assert_eq!(snapshot.peer_tokens, [0; 4]);
         assert_eq!(snapshot.build_hash, "0".repeat(64));
     }
@@ -807,7 +874,7 @@ mod tests {
             (208, 110),
             (212, 111),
             (832, 112),
-            (836, 113),
+            (836, NativeErrorCode::LuaSendArgument.value() as u32),
             (840, 114),
             (844, 3),
             (848, 115),
@@ -825,6 +892,11 @@ mod tests {
         }
         mapping.region.write(856, 0x1201_u16.to_le_bytes()).unwrap();
         mapping.region.write(858, 9_u16.to_le_bytes()).unwrap();
+        mapping.region.write(1_104, 2_u32.to_le_bytes()).unwrap();
+        mapping
+            .region
+            .write(1_112, 1.5_f64.to_bits().to_le_bytes())
+            .unwrap();
         let i64_fields = [
             (48, 201_i64),
             (56, 202),
@@ -896,7 +968,7 @@ mod tests {
         let snapshot = mapping.read_snapshot().unwrap();
         assert_eq!(snapshot.runtime, RuntimeState::Active);
         assert_eq!(snapshot.compatibility, CompatibilityState::Ready);
-        assert_eq!(snapshot.error_code, 7);
+        assert_eq!(snapshot.error_code, NativeErrorCode::BackendMismatch);
         assert_eq!(snapshot.backend, BackendKind::Steam);
         assert_eq!((snapshot.online_frame, snapshot.flags), (101, 102));
         assert_eq!(
@@ -979,7 +1051,7 @@ mod tests {
         );
         assert_eq!(
             (snapshot.last_send_target, snapshot.last_send_reject_error),
-            (112, 113)
+            (112, NativeErrorCode::LuaSendArgument)
         );
         assert_eq!(
             (snapshot.dispatch_guard_frame, snapshot.dispatch_guard),
@@ -990,12 +1062,13 @@ mod tests {
             (115, 116)
         );
         assert_eq!(
-            (
-                snapshot.last_dispatch_port,
-                snapshot.last_dispatch_opcode,
-                snapshot.last_dispatch_payload
-            ),
-            (0x1201, 9, 117)
+            (snapshot.last_dispatch_port, snapshot.last_dispatch_opcode),
+            (0x1201, 9)
+        );
+        assert_eq!(snapshot.last_dispatch_legacy_payload, 117);
+        assert_eq!(
+            snapshot.last_dispatch_payload,
+            TypedPayload::float64(1.5).unwrap()
         );
         assert_eq!(
             (
@@ -1035,5 +1108,94 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let mut session = mapping.into_session(temp.path()).unwrap();
         assert!(session.drain_events().unwrap().is_empty());
+    }
+
+    #[test]
+    fn typed_event_serializes_the_m6_json_contract() {
+        let pid = std::process::id().wrapping_add(50_004);
+        let mapping = IpcMapping::create(pid).unwrap();
+        let offset = IpcLayout::EVENT_OFFSET;
+        mapping
+            .region
+            .write(offset + 16, 45_u32.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 20, 6_u32.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 80, 400_u32.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 84, 1_u32.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 88, u32::MAX.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 92, 0x12ab_u16.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 94, 2_u16.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 96, 2_u32.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 104, 1.5_f64.to_bits().to_le_bytes())
+            .unwrap();
+        mapping.region.write(offset + 112, *b"dispatch\0").unwrap();
+        mapping.region.write(offset, 1_i64.to_le_bytes()).unwrap();
+        mapping.region.write(40, 1_i64.to_le_bytes()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = mapping.into_session(temp.path()).unwrap();
+        let log_path = session.log_path().to_path_buf();
+        let events = session.drain_events().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].payload, TypedPayload::float64(1.5).unwrap());
+        let root: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(log_path).unwrap().trim()).unwrap();
+        assert_eq!(root["payloadKind"], 2);
+        assert_eq!(root["payloadBits"], "3ff8000000000000");
+        assert_eq!(root["payload"], 1.5);
+    }
+
+    #[test]
+    fn nonzero_m6_reserved_fields_are_rejected() {
+        let snapshot_pid = std::process::id().wrapping_add(50_005);
+        let snapshot_mapping = IpcMapping::create(snapshot_pid).unwrap();
+        snapshot_mapping
+            .region
+            .write(1_108, 1_u32.to_le_bytes())
+            .unwrap();
+        assert!(matches!(
+            snapshot_mapping.read_snapshot(),
+            Err(IpcError::NonZeroReserved("snapshot.reserved_m6"))
+        ));
+
+        let event_pid = std::process::id().wrapping_add(50_006);
+        let event_mapping = IpcMapping::create(event_pid).unwrap();
+        event_mapping.region.write(40, 1_i64.to_le_bytes()).unwrap();
+        event_mapping
+            .region
+            .write(IpcLayout::EVENT_OFFSET + 100, 1_u32.to_le_bytes())
+            .unwrap();
+        event_mapping
+            .region
+            .write(IpcLayout::EVENT_OFFSET, 1_i64.to_le_bytes())
+            .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = event_mapping.into_session(temp.path()).unwrap();
+        assert!(matches!(
+            session.drain_events(),
+            Err(IpcError::NonZeroReserved("event.reserved_m6"))
+        ));
     }
 }

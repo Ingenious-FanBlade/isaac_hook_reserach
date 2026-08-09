@@ -22,7 +22,7 @@
     <NMakeBuildCommandLine>pwsh.exe -NoProfile -File "$(ProjectDir)build.ps1" -Configuration $(Configuration)</NMakeBuildCommandLine>
     <NMakeReBuildCommandLine>pwsh.exe -NoProfile -File "$(ProjectDir)build.ps1" -Clean -Configuration $(Configuration) &amp;&amp; pwsh.exe -NoProfile -File "$(ProjectDir)build.ps1" -Configuration $(Configuration)</NMakeReBuildCommandLine>
     <NMakeCleanCommandLine>pwsh.exe -NoProfile -File "$(ProjectDir)build.ps1" -Clean -Configuration $(Configuration)</NMakeCleanCommandLine>
-    <NMakeOutput>$(MSBuildThisFileDirectory)..\..\out\M5-fixed\$(Configuration)\IssacOnlineSync.exe;$(MSBuildThisFileDirectory)..\..\out\M5-fixed\$(Configuration)\IssacOnlineSync.Helper.x86.exe</NMakeOutput>
+    <NMakeOutput>$(MSBuildThisFileDirectory)..\..\out\M6\$(Configuration)\IssacOnlineSync.exe;$(MSBuildThisFileDirectory)..\..\out\M6\$(Configuration)\IssacOnlineSync.Helper.x86.exe</NMakeOutput>
   </PropertyGroup>
   <ItemGroup>
     <None Include="Cargo.toml" /><None Include="Cargo.lock" /><None Include="rust-toolchain.toml" /><None Include="build.ps1" />

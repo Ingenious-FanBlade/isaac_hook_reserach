@@ -7,8 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $workspace = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $repository = [System.IO.Path]::GetFullPath((Join-Path $workspace '..\..'))
-$output = [System.IO.Path]::GetFullPath((Join-Path $repository "out\M5-fixed\$Configuration"))
-$objectRoot = [System.IO.Path]::GetFullPath((Join-Path $repository 'out\M5-fixed\obj'))
+$output = [System.IO.Path]::GetFullPath((Join-Path $repository "out\M6\$Configuration"))
+$objectRoot = [System.IO.Path]::GetFullPath((Join-Path $repository 'out\M6\obj'))
 $targetRoot = [System.IO.Path]::GetFullPath((Join-Path $objectRoot 'cargo-target'))
 $cargoHome = [System.IO.Path]::GetFullPath((Join-Path $objectRoot 'cargo-home'))
 $stage = [System.IO.Path]::GetFullPath((Join-Path $objectRoot "online-sync-stage\$Configuration-$PID"))
@@ -29,8 +29,8 @@ $intermediateDeliveries = @(
 ) | ForEach-Object { [System.IO.Path]::GetFullPath((Join-Path $output $_)) }
 
 foreach ($path in @($output, $objectRoot, $targetRoot, $cargoHome, $stage)) {
-    if (-not $path.StartsWith([System.IO.Path]::GetFullPath((Join-Path $repository 'out\M5-fixed')), [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "拒绝使用 M5-fixed 输出根之外的路径：$path"
+    if (-not $path.StartsWith([System.IO.Path]::GetFullPath((Join-Path $repository 'out\M6')), [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "拒绝使用 M6 输出根之外的路径：$path"
     }
 }
 
