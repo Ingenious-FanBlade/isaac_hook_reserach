@@ -25,9 +25,11 @@ bool LuaAdapter::Resolve()
     LUA_EXPORT(pushnil, "lua_pushnil");
     LUA_EXPORT(pushboolean, "lua_pushboolean");
     LUA_EXPORT(pushinteger, "lua_pushinteger");
+    LUA_EXPORT(pushnumber, "lua_pushnumber");
     LUA_EXPORT(pushstring, "lua_pushstring");
     LUA_EXPORT(tolstring, "lua_tolstring");
     LUA_EXPORT(tointegerx, "lua_tointegerx");
+    LUA_EXPORT(tonumberx, "lua_tonumberx");
     LUA_EXPORT(isinteger, "lua_isinteger");
     LUA_EXPORT(pushvalue, "lua_pushvalue");
     LUA_EXPORT(ref, "luaL_ref");
@@ -39,8 +41,54 @@ bool LuaAdapter::Resolve()
 bool LuaAdapter::IsResolved() const
 {
     return checkstack && gettop && settop && type && createtable && pushcclosure && rawget &&
-           rawgeti && rawset && pushnil && pushboolean && pushinteger && pushstring && tolstring &&
-           tointegerx && isinteger && pushvalue && ref && unref;
+           rawgeti && rawset && pushnil && pushboolean && pushinteger && pushnumber && pushstring &&
+           tolstring && tointegerx && tonumberx && isinteger && pushvalue && ref && unref;
+}
+
+LuaNumericResult ReadLuaNumericPayload(const LuaAdapter& adapter, void* state, int index,
+                                       std::uint16_t port, std::uint16_t opcode,
+                                       CustomFrameOpV2& output)
+{
+    constexpr int lua_type_number = 3;
+    output = {};
+    if (!state || !adapter.type || !adapter.isinteger || !adapter.tointegerx ||
+        !adapter.tonumberx || adapter.type(state, index) != lua_type_number)
+        return LuaNumericResult::NotNumber;
+    if (adapter.isinteger(state, index))
+    {
+        int valid = 0;
+        const std::int64_t payload = adapter.tointegerx(state, index, &valid);
+        if (!valid || payload < INT32_MIN || payload > INT32_MAX)
+            return LuaNumericResult::IntegerRange;
+        output = MakeInt32Operation(port, opcode, static_cast<std::int32_t>(payload));
+        return LuaNumericResult::Success;
+    }
+    int valid = 0;
+    const double payload = adapter.tonumberx(state, index, &valid);
+    if (!valid || !MakeFloat64Operation(port, opcode, payload, output))
+        return LuaNumericResult::FloatNotFinite;
+    return LuaNumericResult::Success;
+}
+
+bool PushLuaNumericPayload(const LuaAdapter& adapter, void* state,
+                           const CustomFrameOpV2& operation)
+{
+    if (!state) return false;
+    std::int32_t integer_payload = 0;
+    if (DecodeInt32Payload(operation, integer_payload))
+    {
+        if (!adapter.pushinteger) return false;
+        adapter.pushinteger(state, integer_payload);
+        return true;
+    }
+    double float_payload = 0.0;
+    if (DecodeFloat64Payload(operation, float_payload))
+    {
+        if (!adapter.pushnumber) return false;
+        adapter.pushnumber(state, float_payload);
+        return true;
+    }
+    return false;
 }
 
 } // namespace isaac_sync::v2::runtime

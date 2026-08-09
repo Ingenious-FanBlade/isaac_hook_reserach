@@ -4,6 +4,7 @@
 #include <bcrypt.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <set>
 
@@ -95,6 +96,78 @@ bool IsKnownMessageKind(std::uint8_t value) {
            value <= static_cast<std::uint8_t>(MessageKind::ActivateCommit);
 }
 
+bool IsNoOp(const CustomFrameOpV2& operation) {
+    const CustomFrameOpV2 empty{};
+    return std::memcmp(&operation, &empty, sizeof(operation)) == 0;
+}
+
+bool IsCanonicalOperation(const CustomFrameOpV2& operation) {
+    if (IsNoOp(operation)) return true;
+    if (!operation.port || operation.reserved[0] || operation.reserved[1] ||
+        operation.reserved[2]) {
+        return false;
+    }
+    const auto kind = static_cast<PayloadKind>(operation.payload_kind);
+    if (kind == PayloadKind::Int32) {
+        return (operation.payload_bits >> 32) == 0;
+    }
+    if (kind == PayloadKind::Float64) {
+        constexpr std::uint64_t exponent_mask = 0x7FF0000000000000ull;
+        constexpr std::uint64_t negative_zero = 0x8000000000000000ull;
+        return operation.payload_bits != negative_zero &&
+               (operation.payload_bits & exponent_mask) != exponent_mask;
+    }
+    return false;
+}
+
+CustomFrameOpV2 MakeInt32Operation(std::uint16_t port, std::uint16_t opcode,
+                                   std::int32_t payload) {
+    CustomFrameOpV2 operation{};
+    operation.port = port;
+    operation.opcode = opcode;
+    operation.payload_kind = static_cast<std::uint8_t>(PayloadKind::Int32);
+    operation.payload_bits = static_cast<std::uint32_t>(payload);
+    return operation;
+}
+
+bool MakeFloat64Operation(std::uint16_t port, std::uint16_t opcode, double payload,
+                          CustomFrameOpV2& output) {
+    static_assert(sizeof(double) == sizeof(std::uint64_t),
+                  "M6 requires IEEE-754 binary64 lua_Number");
+    output = {};
+    if (!port || !std::isfinite(payload)) return false;
+    output.port = port;
+    output.opcode = opcode;
+    output.payload_kind = static_cast<std::uint8_t>(PayloadKind::Float64);
+    if (payload != 0.0) {
+        std::memcpy(&output.payload_bits, &payload, sizeof(payload));
+    }
+    return IsCanonicalOperation(output);
+}
+
+bool DecodeInt32Payload(const CustomFrameOpV2& operation, std::int32_t& output) {
+    output = 0;
+    if (!IsCanonicalOperation(operation) ||
+        operation.payload_kind != static_cast<std::uint8_t>(PayloadKind::Int32)) {
+        return false;
+    }
+    const std::uint32_t bits = static_cast<std::uint32_t>(operation.payload_bits);
+    std::memcpy(&output, &bits, sizeof(output));
+    return true;
+}
+
+bool DecodeFloat64Payload(const CustomFrameOpV2& operation, double& output) {
+    static_assert(sizeof(double) == sizeof(std::uint64_t),
+                  "M6 requires IEEE-754 binary64 lua_Number");
+    output = 0.0;
+    if (!IsCanonicalOperation(operation) ||
+        operation.payload_kind != static_cast<std::uint8_t>(PayloadKind::Float64)) {
+        return false;
+    }
+    std::memcpy(&output, &operation.payload_bits, sizeof(output));
+    return true;
+}
+
 bool EncodePacket(MessageKind kind, const SessionId& session, std::uint64_t sender_steam_id,
                    std::uint64_t sequence, const void* payload, std::uint16_t payload_size,
                    std::uint16_t flags, PacketBuffer& output) {
@@ -168,17 +241,20 @@ PacketError DecodePacket(const void* packet, std::size_t packet_size,
 
 bool EncodeFrameBatch(const SessionId& session, std::uint64_t sender_steam_id,
                        std::uint64_t sequence, std::uint32_t first_frame,
-                       const CustomFrameOpV1* records, std::uint16_t count,
+                       const CustomFrameOpV2* records, std::uint16_t count,
                        bool sender_committed, PacketBuffer& output) {
     if (!records || count == 0 || count > kMaxBatchRecords) return false;
+    for (std::uint16_t index = 0; index < count; ++index) {
+        if (!IsCanonicalOperation(records[index])) return false;
+    }
     std::array<std::uint8_t, sizeof(FrameBatchPrefixV1) +
-        kMaxBatchRecords * sizeof(CustomFrameOpV1)> payload{};
-    FrameBatchPrefixV1 prefix{first_frame, count, sizeof(CustomFrameOpV1)};
+        kMaxBatchRecords * sizeof(CustomFrameOpV2)> payload{};
+    FrameBatchPrefixV1 prefix{first_frame, count, sizeof(CustomFrameOpV2)};
     std::memcpy(payload.data(), &prefix, sizeof(prefix));
     std::memcpy(payload.data() + sizeof(prefix), records,
-                static_cast<std::size_t>(count) * sizeof(CustomFrameOpV1));
+                static_cast<std::size_t>(count) * sizeof(CustomFrameOpV2));
     const auto payload_size = static_cast<std::uint16_t>(
-        sizeof(prefix) + static_cast<std::size_t>(count) * sizeof(CustomFrameOpV1));
+        sizeof(prefix) + static_cast<std::size_t>(count) * sizeof(CustomFrameOpV2));
     return EncodePacket(MessageKind::FrameBatch, session, sender_steam_id, sequence,
                         payload.data(), payload_size,
                         sender_committed ? kPacketFlagSenderCommitted : 0, output);
@@ -195,17 +271,22 @@ FrameBatchError DecodeFrameBatch(const DecodedPacket& packet, DecodedFrameBatch&
     if (prefix.record_count == 0 || prefix.record_count > kMaxBatchRecords) {
         return FrameBatchError::Count;
     }
-    if (prefix.record_size != sizeof(CustomFrameOpV1)) return FrameBatchError::RecordSize;
+    if (prefix.record_size != sizeof(CustomFrameOpV2)) return FrameBatchError::RecordSize;
     const std::size_t expected = sizeof(prefix) +
-        static_cast<std::size_t>(prefix.record_count) * sizeof(CustomFrameOpV1);
+        static_cast<std::size_t>(prefix.record_count) * sizeof(CustomFrameOpV2);
     if (packet.payload_size != expected) return FrameBatchError::Size;
     if (prefix.first_frame > UINT32_MAX - (prefix.record_count - 1u)) {
         return FrameBatchError::Overflow;
     }
-    output.first_frame = prefix.first_frame;
-    output.count = prefix.record_count;
-    std::memcpy(output.records.data(), packet.payload + sizeof(prefix),
-                static_cast<std::size_t>(prefix.record_count) * sizeof(CustomFrameOpV1));
+    DecodedFrameBatch candidate{};
+    candidate.first_frame = prefix.first_frame;
+    candidate.count = prefix.record_count;
+    std::memcpy(candidate.records.data(), packet.payload + sizeof(prefix),
+                static_cast<std::size_t>(prefix.record_count) * sizeof(CustomFrameOpV2));
+    for (std::uint16_t index = 0; index < candidate.count; ++index) {
+        if (!IsCanonicalOperation(candidate.records[index])) return FrameBatchError::Payload;
+    }
+    output = candidate;
     return FrameBatchError::None;
 }
 
@@ -240,6 +321,45 @@ bool Sha256(const void* data, std::size_t size, Hash256& output) {
     BCryptCloseAlgorithmProvider(algorithm, 0);
     if (!success) output.fill(0);
     return success;
+}
+
+bool DerivePort(const std::string& sync_id, std::uint16_t& output, std::string& error) {
+    output = 0;
+    error.clear();
+    if (sync_id.empty() || sync_id.size() > 96 || !IsValidUtf8(sync_id)) {
+        error = "syncId must be 1..96 bytes of valid UTF-8 without NUL";
+        return false;
+    }
+    std::vector<std::uint8_t> input;
+    static constexpr char domain[] = "IsaacSync/port-v1";
+    input.insert(input.end(), domain, domain + sizeof(domain) - 1);
+    AppendU16(input, static_cast<std::uint16_t>(sync_id.size()));
+    input.insert(input.end(), sync_id.begin(), sync_id.end());
+    Hash256 digest{};
+    if (!Sha256(input.data(), input.size(), digest)) {
+        error = "port SHA-256 failed";
+        return false;
+    }
+    const std::uint32_t value = static_cast<std::uint32_t>(digest[0]) |
+                                (static_cast<std::uint32_t>(digest[1]) << 8) |
+                                (static_cast<std::uint32_t>(digest[2]) << 16) |
+                                (static_cast<std::uint32_t>(digest[3]) << 24);
+    output = static_cast<std::uint16_t>(1u + value % 65535u);
+    return true;
+}
+
+ManifestRegistrationCheck ClassifyManifestRegistration(
+        const std::vector<ManifestEntry>& entries, const std::string& sync_id,
+        std::uint16_t derived_port) {
+    for (const auto& entry : entries) {
+        if (entry.sync_id == sync_id) return ManifestRegistrationCheck::DuplicateSyncId;
+    }
+    for (const auto& entry : entries) {
+        if (entry.port == derived_port) {
+            return ManifestRegistrationCheck::DerivedPortCollision;
+        }
+    }
+    return ManifestRegistrationCheck::Available;
 }
 
 bool CanonicalizeManifest(const std::vector<ManifestEntry>& entries,
@@ -296,7 +416,7 @@ bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids,
     if (!sorted_steam_ids || !player_slots_in_game_order || peer_count < 2 ||
         peer_count > kMaximumPeerCount) return false;
     std::vector<std::uint8_t> bytes;
-    static constexpr char domain[] = "IsaacSyncV2/M5-fixed/roster-v4";
+    static constexpr char domain[] = "IsaacSyncV2/M6/roster-v5";
     bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
     AppendU16(bytes, peer_count);
     std::uint64_t previous = 0;
@@ -322,7 +442,7 @@ bool ComputePeerToken(const SessionId& session, std::uint64_t steam_id,
     output = 0;
     if (!steam_id) return false;
     std::vector<std::uint8_t> bytes;
-    static constexpr char domain[] = "IsaacSyncV2/M5-fixed/peer-token";
+    static constexpr char domain[] = "IsaacSyncV2/M6/peer-token";
     bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
     bytes.insert(bytes.end(), session.begin(), session.end());
     AppendU64(bytes, steam_id);

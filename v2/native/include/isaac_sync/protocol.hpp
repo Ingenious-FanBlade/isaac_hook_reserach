@@ -10,7 +10,7 @@
 
 namespace isaac_sync::v2 {
 
-constexpr std::uint16_t kProtocolVersion = 4;
+constexpr std::uint16_t kProtocolVersion = 5;
 constexpr std::uint8_t kCustomChannel = 0xFD;
 constexpr std::uint16_t kLeadFrames = 12;
 constexpr std::uint16_t kMaxBatchRecords = 16;
@@ -19,15 +19,28 @@ constexpr std::uint16_t kFullMeshTopologyId = 1;
 constexpr std::uint32_t kCapabilityMultiPeerMesh = 1u << 0;
 constexpr std::uint32_t kCapabilityGroupActivationCommit = 1u << 1;
 constexpr std::uint32_t kCapabilitySenderCommittedFrameBatch = 1u << 2;
+constexpr std::uint32_t kCapabilityTypedNumericPayload = 1u << 3;
 constexpr std::uint32_t kRequiredCapabilities = kCapabilityMultiPeerMesh |
                                                  kCapabilityGroupActivationCommit |
-                                                 kCapabilitySenderCommittedFrameBatch;
+                                                 kCapabilitySenderCommittedFrameBatch |
+                                                 kCapabilityTypedNumericPayload;
 constexpr std::uint16_t kPacketFlagSenderCommitted = 1u << 0;
 constexpr std::uint32_t kMaxFutureWindow = 1024;
 constexpr std::uint32_t kFrameHistoryWindow = 32;
 constexpr std::size_t kPacketBufferSize = 512;
-constexpr std::size_t kMaximumWirePacketSize = 184;
+constexpr std::size_t kMaximumWirePacketSize = 312;
 constexpr std::uint8_t kSidecarMagic[4] = {'I', 'S', 'C', 'S'};
+
+enum class PayloadKind : std::uint8_t {
+    None = 0,
+    Int32 = 1,
+    Float64 = 2,
+};
+
+constexpr std::uint32_t kSupportedPayloadKindMask =
+    (1u << static_cast<std::uint8_t>(PayloadKind::None)) |
+    (1u << static_cast<std::uint8_t>(PayloadKind::Int32)) |
+    (1u << static_cast<std::uint8_t>(PayloadKind::Float64));
 
 enum class MessageKind : std::uint8_t {
     Hello = 1,
@@ -72,10 +85,12 @@ struct ActivatePayloadV1 {
     std::uint8_t handshake_hash[32];
 };
 
-struct CustomFrameOpV1 {
+struct CustomFrameOpV2 {
     std::uint16_t port;
     std::uint16_t opcode;
-    std::int32_t payload;
+    std::uint8_t payload_kind;
+    std::uint8_t reserved[3];
+    std::uint64_t payload_bits;
 };
 
 struct FrameBatchPrefixV1 {
@@ -90,10 +105,12 @@ static_assert(sizeof(SidecarHeaderV1) == 48, "sidecar header ABI changed");
 static_assert(offsetof(SidecarHeaderV1, crc32) == 44, "sidecar CRC coverage changed");
 static_assert(sizeof(HelloPayloadV1) == 108, "HELLO payload ABI changed");
 static_assert(sizeof(ActivatePayloadV1) == 40, "ACTIVATE payload ABI changed");
-static_assert(sizeof(CustomFrameOpV1) == 8, "frame operation ABI changed");
+static_assert(sizeof(CustomFrameOpV2) == 16, "frame operation ABI changed");
+static_assert(offsetof(CustomFrameOpV2, payload_bits) == 8,
+              "frame payload bits offset changed");
 static_assert(sizeof(FrameBatchPrefixV1) == 8, "frame batch prefix ABI changed");
 static_assert(sizeof(SidecarHeaderV1) + sizeof(FrameBatchPrefixV1) +
-                  kMaxBatchRecords * sizeof(CustomFrameOpV1) == kMaximumWirePacketSize,
+                  kMaxBatchRecords * sizeof(CustomFrameOpV2) == kMaximumWirePacketSize,
               "maximum packet size changed");
 
 using Hash256 = std::array<std::uint8_t, 32>;
@@ -113,7 +130,7 @@ struct DecodedPacket {
 struct DecodedFrameBatch {
     std::uint32_t first_frame = 0;
     std::uint16_t count = 0;
-    std::array<CustomFrameOpV1, kMaxBatchRecords> records{};
+    std::array<CustomFrameOpV2, kMaxBatchRecords> records{};
 };
 
 enum class PacketError {
@@ -136,6 +153,7 @@ enum class FrameBatchError {
     Count,
     RecordSize,
     Overflow,
+    Payload,
 };
 
 struct PacketExpectations {
@@ -151,6 +169,12 @@ struct ManifestEntry {
     std::uint16_t port = 0;
 };
 
+enum class ManifestRegistrationCheck {
+    Available,
+    DuplicateSyncId,
+    DerivedPortCollision,
+};
+
 std::uint32_t Crc32(const void* data, std::size_t size);
 bool IsKnownMessageKind(std::uint8_t value);
 bool EncodePacket(MessageKind kind, const SessionId& session, std::uint64_t sender_steam_id,
@@ -160,9 +184,22 @@ PacketError DecodePacket(const void* packet, std::size_t packet_size,
                          const PacketExpectations& expected, DecodedPacket& output);
 bool EncodeFrameBatch(const SessionId& session, std::uint64_t sender_steam_id,
                       std::uint64_t sequence, std::uint32_t first_frame,
-                      const CustomFrameOpV1* records, std::uint16_t count,
+                      const CustomFrameOpV2* records, std::uint16_t count,
                       bool sender_committed, PacketBuffer& output);
 FrameBatchError DecodeFrameBatch(const DecodedPacket& packet, DecodedFrameBatch& output);
+
+bool IsNoOp(const CustomFrameOpV2& operation);
+bool IsCanonicalOperation(const CustomFrameOpV2& operation);
+CustomFrameOpV2 MakeInt32Operation(std::uint16_t port, std::uint16_t opcode,
+                                   std::int32_t payload);
+bool MakeFloat64Operation(std::uint16_t port, std::uint16_t opcode, double payload,
+                          CustomFrameOpV2& output);
+bool DecodeInt32Payload(const CustomFrameOpV2& operation, std::int32_t& output);
+bool DecodeFloat64Payload(const CustomFrameOpV2& operation, double& output);
+bool DerivePort(const std::string& sync_id, std::uint16_t& output, std::string& error);
+ManifestRegistrationCheck ClassifyManifestRegistration(
+    const std::vector<ManifestEntry>& entries, const std::string& sync_id,
+    std::uint16_t derived_port);
 
 bool Sha256(const void* data, std::size_t size, Hash256& output);
 bool CanonicalizeManifest(const std::vector<ManifestEntry>& entries,

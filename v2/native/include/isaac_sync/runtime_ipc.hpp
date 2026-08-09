@@ -7,8 +7,8 @@
 
 namespace isaac_sync::v2::runtime {
 
-IpcEventV4* BeginEvent(IpcEventType type);
-void CommitEvent(IpcEventV4* event);
+IpcEventV5* BeginEvent(IpcEventType type);
+void CommitEvent(IpcEventV5* event);
 void PublishEvent(IpcEventType type, const char* text = nullptr,
                   std::uint64_t value0 = 0, std::uint64_t value1 = 0,
                   std::uint64_t message_sequence = 0, std::uint64_t session_token = 0,

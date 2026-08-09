@@ -98,7 +98,7 @@ public:
                  std::uint32_t local_online_frame, std::uint64_t now_ms);
     bool SetActivationRecordsReady(bool all_slots_ready);
     bool SendFrameBatchTo(std::uint16_t recipient_slot, std::uint32_t first_frame,
-                          const CustomFrameOpV1* records, std::uint16_t count,
+                          const CustomFrameOpV2* records, std::uint16_t count,
                           bool sender_committed);
     bool EndGracefully();
     bool Tick(std::uint32_t local_online_frame, std::uint64_t now_ms);

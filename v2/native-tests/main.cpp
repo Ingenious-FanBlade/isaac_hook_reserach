@@ -14,12 +14,14 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <iostream>
 #include <memory>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -38,6 +40,19 @@ Hash256 HashText(const char* text) {
     Hash256 result{};
     CHECK(Sha256(text, std::strlen(text), result));
     return result;
+}
+
+CustomFrameOpV2 IntOperation(std::uint16_t port, std::uint16_t opcode,
+                             std::int32_t payload) {
+    const auto operation = MakeInt32Operation(port, opcode, payload);
+    CHECK(IsCanonicalOperation(operation));
+    return operation;
+}
+
+CustomFrameOpV2 FloatOperation(std::uint16_t port, std::uint16_t opcode, double payload) {
+    CustomFrameOpV2 operation{};
+    CHECK(MakeFloat64Operation(port, opcode, payload, operation));
+    return operation;
 }
 
 struct Envelope {
@@ -104,8 +119,8 @@ struct Endpoint {
         CHECK(ComputeRosterHash(config.steam_ids.data(),
                                 config.player_slots_in_game_order.data(),
                                 count, config.roster_hash));
-        config.build_hash = HashText("m5-fixed-build");
-        config.manifest_hash = HashText("m5-fixed-manifest");
+        config.build_hash = HashText("m6-build");
+        config.manifest_hash = HashText("m6-manifest");
     }
 };
 
@@ -151,7 +166,7 @@ void StartWarmup(MemoryNetwork& network, Endpoints& endpoints) {
 
 void CompleteActivation(MemoryNetwork& network, Endpoints& endpoints) {
     const std::uint32_t activation = endpoints[0]->engine.ActivationFrame();
-    const CustomFrameOpV1 no_op{};
+    const CustomFrameOpV2 no_op{};
     for (std::uint16_t sender = 0; sender < endpoints.size(); ++sender) {
         CHECK(endpoints[sender]->engine.ActivationFrame() == activation);
         for (std::uint16_t recipient = 0; recipient < endpoints.size(); ++recipient) {
@@ -196,7 +211,7 @@ struct MockHandlerInvoker final : IHandlerInvoker {
     std::uint32_t failing_slot = UINT32_MAX;
 
     HandlerInvokeResult Invoke(std::uint32_t sender_slot,
-                               const CustomFrameOpV1&, std::uint32_t) override {
+                               const CustomFrameOpV2&, std::uint32_t) override {
         slots.push_back(sender_slot);
         return sender_slot == failing_slot ? HandlerInvokeResult::PcallFailure
                                            : HandlerInvokeResult::Success;
@@ -210,6 +225,47 @@ struct MockOriginalDispatch final : IOriginalDispatch {
         return argument + 1;
     }
 };
+
+struct MockLuaNumberState {
+    bool number = true;
+    bool integer = false;
+    std::int64_t integer_value = 0;
+    double number_value = 0.0;
+    bool pushed_integer = false;
+    bool pushed_number = false;
+    std::int64_t pushed_integer_value = 0;
+    double pushed_number_value = 0.0;
+};
+
+int __cdecl MockLuaType(void* state, int) {
+    return static_cast<MockLuaNumberState*>(state)->number ? 3 : 0;
+}
+
+int __cdecl MockLuaIsInteger(void* state, int) {
+    return static_cast<MockLuaNumberState*>(state)->integer ? 1 : 0;
+}
+
+std::int64_t __cdecl MockLuaToInteger(void* state, int, int* valid) {
+    *valid = 1;
+    return static_cast<MockLuaNumberState*>(state)->integer_value;
+}
+
+double __cdecl MockLuaToNumber(void* state, int, int* valid) {
+    *valid = 1;
+    return static_cast<MockLuaNumberState*>(state)->number_value;
+}
+
+void __cdecl MockLuaPushInteger(void* state, std::int64_t value) {
+    auto* mock = static_cast<MockLuaNumberState*>(state);
+    mock->pushed_integer = true;
+    mock->pushed_integer_value = value;
+}
+
+void __cdecl MockLuaPushNumber(void* state, double value) {
+    auto* mock = static_cast<MockLuaNumberState*>(state);
+    mock->pushed_number = true;
+    mock->pushed_number_value = value;
+}
 
 struct MockSteamApi final : ISteamNetworking006Api {
     struct Incoming { std::uint64_t remote = 0; PacketBuffer packet{}; };
@@ -309,6 +365,86 @@ void TestPublicationAndRuntimeModules() {
     CHECK(!adapter.IsResolved());
 }
 
+void TestLuaNumericAdapter() {
+    runtime::ManifestInvalidLatch manifest_invalid;
+    CHECK(!manifest_invalid.IsInvalid());
+    manifest_invalid.Invalidate();
+    CHECK(manifest_invalid.IsInvalid());
+    // Session reset deliberately does not touch the Lua-state-scoped latch.
+    CHECK(manifest_invalid.IsInvalid());
+    CHECK(manifest_invalid.Clear());
+    CHECK(!manifest_invalid.IsInvalid() && !manifest_invalid.Clear());
+
+    runtime::LuaAdapter adapter{};
+    adapter.type = &MockLuaType;
+    adapter.isinteger = &MockLuaIsInteger;
+    adapter.tointegerx = &MockLuaToInteger;
+    adapter.tonumberx = &MockLuaToNumber;
+    adapter.pushinteger = &MockLuaPushInteger;
+    adapter.pushnumber = &MockLuaPushNumber;
+    MockLuaNumberState state{};
+    CustomFrameOpV2 operation{};
+
+    state.integer = true;
+    state.integer_value = INT32_MIN;
+    CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 1, operation) ==
+          runtime::LuaNumericResult::Success);
+    CHECK(operation.payload_kind == static_cast<std::uint8_t>(PayloadKind::Int32));
+    CHECK(runtime::PushLuaNumericPayload(adapter, &state, operation));
+    CHECK(state.pushed_integer && state.pushed_integer_value == INT32_MIN);
+
+    state = {};
+    state.integer = true;
+    state.integer_value = static_cast<std::int64_t>(INT32_MAX) + 1;
+    CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 1, operation) ==
+          runtime::LuaNumericResult::IntegerRange);
+
+    state = {};
+    state.number_value = 1.0;
+    CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 2, operation) ==
+          runtime::LuaNumericResult::Success);
+    CHECK(operation.payload_kind == static_cast<std::uint8_t>(PayloadKind::Float64));
+    CHECK(runtime::PushLuaNumericPayload(adapter, &state, operation));
+    CHECK(state.pushed_number && state.pushed_number_value == 1.0 && !state.pushed_integer);
+
+    state = {};
+    state.number_value = -0.0;
+    CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 2, operation) ==
+          runtime::LuaNumericResult::Success);
+    CHECK(operation.payload_bits == 0);
+
+    state.number_value = std::numeric_limits<double>::quiet_NaN();
+    CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 2, operation) ==
+          runtime::LuaNumericResult::FloatNotFinite);
+    state.number_value = std::numeric_limits<double>::infinity();
+    CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 2, operation) ==
+          runtime::LuaNumericResult::FloatNotFinite);
+
+    LocalFrameSealer sealer;
+    sealer.Reset(100);
+    CHECK(sealer.PendingCount() == 0 && sealer.NextUnsealedFrame() == 100);
+    CHECK(!sealer.Contains(102));
+    // LuaSend validates numeric payload before computing or occupying a target.
+    state.number_value = std::numeric_limits<double>::quiet_NaN();
+    CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 2, operation) ==
+          runtime::LuaNumericResult::FloatNotFinite);
+    CHECK(sealer.PendingCount() == 0 && sealer.NextUnsealedFrame() == 100 &&
+          !sealer.Contains(102));
+    state.number_value = 1.5;
+    CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 2, operation) ==
+          runtime::LuaNumericResult::Success);
+    CHECK(sealer.Queue(102, operation, 100) == FrameStoreResult::Inserted);
+    CHECK(sealer.PendingCount() == 1 && sealer.NextUnsealedFrame() == 100);
+    SealedFrameBatch pending{};
+    CHECK(sealer.PrepareBatch(102, pending) == FrameStoreResult::Inserted);
+    CHECK(pending.count == 3 &&
+          std::memcmp(&pending.records[2], &operation, sizeof(operation)) == 0);
+
+    state.number = false;
+    CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 2, operation) ==
+          runtime::LuaNumericResult::NotNumber);
+}
+
 void TestHashesManifestRosterAndTokens() {
     static constexpr char crc_text[] = "123456789";
     CHECK(Crc32(crc_text, sizeof(crc_text) - 1) == 0xCBF43926u);
@@ -330,13 +466,40 @@ void TestHashesManifestRosterAndTokens() {
     CHECK(ComputeManifestHash(second, second_hash, error));
     CHECK(first_hash == second_hash);
 
+    std::uint16_t port = 0;
+    CHECK(DerivePort("dev.isaacsync.v2.m6-typed-payload-smoke", port, error));
+    CHECK(port == 57458);
+    CHECK(DerivePort("dev.isaacsync.collision.59", port, error) && port == 54215);
+    CHECK(DerivePort("dev.isaacsync.collision.63", port, error) && port == 54215);
+    CHECK(DerivePort("a", port, error) && port == 24576);
+    CHECK(DerivePort(std::string("\xE4\xBD\xA0\xE5\xA5\xBD", 6), port, error) &&
+          port == 26841);
+    CHECK(DerivePort(std::string(96, 'x'), port, error) && port == 56708);
+    CHECK(!DerivePort("", port, error));
+    CHECK(!DerivePort(std::string(97, 'x'), port, error));
+    CHECK(!DerivePort(std::string("embedded\0nul", 12), port, error));
+    CHECK(!DerivePort(std::string("\xC0\xAF", 2), port, error));
+    const std::vector<ManifestEntry> collision_first{{
+        "dev.isaacsync.collision.59", 1, 54215}};
+    CHECK(ClassifyManifestRegistration(collision_first,
+                                       "dev.isaacsync.collision.59", 54215) ==
+          ManifestRegistrationCheck::DuplicateSyncId);
+    CHECK(ClassifyManifestRegistration(collision_first,
+                                       "dev.isaacsync.collision.63", 54215) ==
+          ManifestRegistrationCheck::DerivedPortCollision);
+    const std::vector<ManifestEntry> collision_second{{
+        "dev.isaacsync.collision.63", 9, 54215}};
+    CHECK(ClassifyManifestRegistration(collision_second,
+                                       "dev.isaacsync.collision.59", 54215) ==
+          ManifestRegistrationCheck::DerivedPortCollision);
+
     const std::array<std::uint64_t, 3> ids{{10, 20, 30}};
     const std::array<std::uint16_t, 3> identity_slots{{0, 1, 2}};
     Hash256 roster_hash{};
     CHECK(ComputeRosterHash(ids.data(), identity_slots.data(), 3, roster_hash));
     static constexpr std::uint8_t expected_roster[32] = {
-        0x7A,0x85,0x0C,0xDD,0x18,0x43,0x40,0x68,0xBF,0x2C,0xE7,0xD3,0x64,0xF5,0xE5,0x45,
-        0x33,0xC5,0xEA,0x2D,0xF3,0xD4,0x69,0xE5,0x8A,0x0A,0xD5,0x8E,0xB9,0xB7,0x7E,0x5D,
+        0x92,0x32,0x2F,0xAA,0xF4,0xFF,0x0D,0x27,0x3D,0x4F,0x9F,0xCA,0xFE,0x15,0x22,0x49,
+        0xED,0xD1,0x92,0xC8,0x71,0x16,0xD6,0x6A,0x93,0x1D,0x71,0xAD,0xF4,0xCE,0x94,0xF7,
     };
     CHECK(std::memcmp(roster_hash.data(), expected_roster, sizeof(expected_roster)) == 0);
     const std::array<std::uint16_t, 3> reversed_slots{{1, 0, 2}};
@@ -356,41 +519,47 @@ void TestHashesManifestRosterAndTokens() {
     CHECK(token_a != 0 && token_a != token_b);
 }
 
-void TestProtocolV4AndLegacyGoldenVectors() {
+void TestProtocolV5AndLegacyGoldenVectors() {
     const SessionId session = TestSession();
-    const CustomFrameOpV1 operation{0x1201, 0x3456, -1234567};
+    const CustomFrameOpV2 operation = IntOperation(0x1201, 0x3456, -1234567);
     PacketBuffer packet{};
     CHECK(EncodePacket(MessageKind::FrameBatch, session, 0x1122334455667788ull,
                        0x0102030405060708ull, &operation, sizeof(operation), 0, packet));
     SidecarHeaderV1 header{};
     std::memcpy(&header, packet.bytes.data(), sizeof(header));
-    CHECK(header.protocol_version == 4 && header.crc32 == 0x914DF220u);
-    static_assert(kMaximumWirePacketSize == 184 && sizeof(HelloPayloadV1) == 108);
+    CHECK(header.protocol_version == 5 && header.crc32 == 0x8DDD1A6Bu);
+    static_assert(kMaximumWirePacketSize == 312 && sizeof(HelloPayloadV1) == 108);
 
     PacketBuffer v2 = packet;
     const std::uint16_t version2 = 2;
-    const std::uint32_t crc2 = 0x1CE998E8u;
+    const std::uint32_t crc2 = 0xDD36614Eu;
     std::memcpy(v2.bytes.data() + offsetof(SidecarHeaderV1, protocol_version), &version2, 2);
     std::memcpy(v2.bytes.data() + offsetof(SidecarHeaderV1, crc32), &crc2, 4);
     PacketBuffer v3 = packet;
     const std::uint16_t version3 = 3;
-    const std::uint32_t crc3 = 0x21587434u;
+    const std::uint32_t crc3 = 0xC0A37299u;
     std::memcpy(v3.bytes.data() + offsetof(SidecarHeaderV1, protocol_version), &version3, 2);
     std::memcpy(v3.bytes.data() + offsetof(SidecarHeaderV1, crc32), &crc3, 4);
     PacketBuffer v1 = packet;
     const std::uint16_t version1 = 1;
-    const std::uint32_t crc1 = 0x5A3BAD8Cu;
+    const std::uint32_t crc1 = 0xFB895537u;
     std::memcpy(v1.bytes.data() + offsetof(SidecarHeaderV1, protocol_version), &version1, 2);
     std::memcpy(v1.bytes.data() + offsetof(SidecarHeaderV1, crc32), &crc1, 4);
+    PacketBuffer v4 = packet;
+    const std::uint16_t version4 = 4;
+    const std::uint32_t crc4 = 0x904809BCu;
+    std::memcpy(v4.bytes.data() + offsetof(SidecarHeaderV1, protocol_version), &version4, 2);
+    std::memcpy(v4.bytes.data() + offsetof(SidecarHeaderV1, crc32), &crc4, 4);
     PacketExpectations expected{&session, 0x1122334455667788ull,
                                 0x0102030405060708ull, false};
     DecodedPacket decoded{};
     CHECK(DecodePacket(v1.bytes.data(), v1.size, expected, decoded) == PacketError::Version);
     CHECK(DecodePacket(v2.bytes.data(), v2.size, expected, decoded) == PacketError::Version);
     CHECK(DecodePacket(v3.bytes.data(), v3.size, expected, decoded) == PacketError::Version);
+    CHECK(DecodePacket(v4.bytes.data(), v4.size, expected, decoded) == PacketError::Version);
     CHECK(DecodePacket(packet.bytes.data(), packet.size, expected, decoded) == PacketError::None);
 
-    std::array<CustomFrameOpV1, kMaxBatchRecords> records{};
+    std::array<CustomFrameOpV2, kMaxBatchRecords> records{};
     CHECK(EncodeFrameBatch(session, 10, 1, 500, records.data(), 16, false, packet));
     CHECK(packet.size == kMaximumWirePacketSize);
     expected = {&session, 10, 1, false};
@@ -399,13 +568,110 @@ void TestProtocolV4AndLegacyGoldenVectors() {
     CHECK(DecodeFrameBatch(decoded, batch) == FrameBatchError::None);
     CHECK(batch.first_frame == 500 && batch.count == 16);
 
-    records[0] = {0x1201, 1, 7};
+    records[0] = IntOperation(0x1201, 1, 7);
     CHECK(EncodeFrameBatch(session, 10, 2, 600, records.data(), 1, true, packet));
     expected.next_sequence = 2;
     CHECK(DecodePacket(packet.bytes.data(), packet.size, expected, decoded) == PacketError::None);
     CHECK(decoded.header.flags == kPacketFlagSenderCommitted);
     CHECK(!EncodePacket(MessageKind::Hello, session, 10, 3, nullptr, 0,
                         kPacketFlagSenderCommitted, packet));
+}
+
+void TestTypedPayloadCanonicalizationAndDecoder() {
+    for (const std::int32_t value : {INT32_MIN, -1, 0, 1, INT32_MAX}) {
+        const CustomFrameOpV2 operation = IntOperation(0x1201, 7, value);
+        CHECK(operation.payload_kind == static_cast<std::uint8_t>(PayloadKind::Int32));
+        CHECK((operation.payload_bits >> 32) == 0);
+        std::int32_t decoded = 0;
+        CHECK(DecodeInt32Payload(operation, decoded) && decoded == value);
+    }
+    CHECK(IntOperation(0x1201, 7, -1).payload_bits == 0x00000000FFFFFFFFull);
+
+    const std::array<double, 10> floats{{
+        0.0,
+        0.5,
+        -0.5,
+        std::numeric_limits<double>::denorm_min(),
+        -std::numeric_limits<double>::denorm_min(),
+        std::numeric_limits<double>::min(),
+        -std::numeric_limits<double>::min(),
+        std::numeric_limits<double>::max(),
+        -std::numeric_limits<double>::max(),
+        1234567.25,
+    }};
+    for (const double value : floats) {
+        const CustomFrameOpV2 operation = FloatOperation(0x1201, 8, value);
+        double decoded = 0.0;
+        CHECK(DecodeFloat64Payload(operation, decoded));
+        CHECK(std::memcmp(&decoded, &value, sizeof(value)) == 0);
+    }
+    CustomFrameOpV2 normalized{};
+    CHECK(MakeFloat64Operation(0x1201, 8, -0.0, normalized));
+    CHECK(normalized.payload_bits == 0);
+    CHECK(!MakeFloat64Operation(0x1201, 8,
+                                std::numeric_limits<double>::infinity(), normalized));
+    CHECK(!MakeFloat64Operation(0x1201, 8,
+                                -std::numeric_limits<double>::infinity(), normalized));
+    CHECK(!MakeFloat64Operation(0x1201, 8,
+                                std::numeric_limits<double>::quiet_NaN(), normalized));
+
+    const auto decode_raw = [](const std::array<CustomFrameOpV2, kMaxBatchRecords>& records,
+                               std::uint16_t count, std::uint16_t record_size,
+                               DecodedFrameBatch& output) {
+        std::array<std::uint8_t, sizeof(FrameBatchPrefixV1) +
+            sizeof(CustomFrameOpV2) * kMaxBatchRecords> payload{};
+        const FrameBatchPrefixV1 prefix{700, count, record_size};
+        std::memcpy(payload.data(), &prefix, sizeof(prefix));
+        std::memcpy(payload.data() + sizeof(prefix), records.data(),
+                    static_cast<std::size_t>(count) * sizeof(CustomFrameOpV2));
+        DecodedPacket packet{};
+        packet.header.kind = static_cast<std::uint8_t>(MessageKind::FrameBatch);
+        packet.payload = payload.data();
+        packet.payload_size = static_cast<std::uint16_t>(
+            sizeof(prefix) + static_cast<std::size_t>(count) * sizeof(CustomFrameOpV2));
+        return DecodeFrameBatch(packet, output);
+    };
+
+    std::array<CustomFrameOpV2, kMaxBatchRecords> records{};
+    records[0] = FloatOperation(0x1201, 1, 1.5);
+    DecodedFrameBatch output{};
+    CHECK(decode_raw(records, 1, sizeof(CustomFrameOpV2), output) == FrameBatchError::None);
+    CHECK(output.records[0].payload_bits == records[0].payload_bits);
+    CHECK(decode_raw(records, 1, 8, output) == FrameBatchError::RecordSize);
+
+    const auto expect_payload_failure = [&](CustomFrameOpV2 invalid) {
+        records.fill({});
+        records[kMaxBatchRecords - 1] = invalid;
+        output = {};
+        CHECK(decode_raw(records, kMaxBatchRecords, sizeof(CustomFrameOpV2), output) ==
+              FrameBatchError::Payload);
+        CHECK(output.count == 0 && output.first_frame == 0);
+    };
+    CustomFrameOpV2 invalid{};
+    invalid.opcode = 1;
+    expect_payload_failure(invalid);
+    invalid = IntOperation(0x1201, 1, 1);
+    invalid.reserved[1] = 1;
+    expect_payload_failure(invalid);
+    invalid = IntOperation(0x1201, 1, -1);
+    invalid.payload_bits |= 1ull << 32;
+    expect_payload_failure(invalid);
+    invalid = FloatOperation(0x1201, 1, 1.0);
+    invalid.payload_kind = 3;
+    expect_payload_failure(invalid);
+    invalid = FloatOperation(0x1201, 1, 1.0);
+    invalid.payload_bits = 0x7FF0000000000000ull;
+    expect_payload_failure(invalid);
+    invalid.payload_bits = 0xFFF0000000000000ull;
+    expect_payload_failure(invalid);
+    invalid.payload_bits = 0x7FF8000000000001ull;
+    expect_payload_failure(invalid);
+    invalid.payload_bits = 0x8000000000000000ull;
+    expect_payload_failure(invalid);
+
+    PacketBuffer packet{};
+    const SessionId session = TestSession();
+    CHECK(!EncodeFrameBatch(session, 10, 1, 700, &invalid, 1, true, packet));
 }
 
 void TestRosterCanonicalizationAndStability() {
@@ -489,20 +755,31 @@ void TestRosterCanonicalizationAndStability() {
 void TestFrameStoreAtomicBatchAndSealer() {
     FrameStore store;
     store.Reset(100, FrameSlotState::ReceivedRemote);
-    std::array<CustomFrameOpV1, 2> invalid{{{}, {0, 1, 0}}};
+    std::array<CustomFrameOpV2, 2> invalid{};
+    invalid[1].opcode = 1;
     CHECK(store.InsertBatchAtomic(100, invalid.data(), 2, 100) ==
           FrameStoreResult::InvalidOperation);
     CHECK(store.StateOf(100) == FrameSlotState::Empty);
 
-    std::array<CustomFrameOpV1, 2> valid{{{}, {0x1201, 1, -7}}};
+    std::array<CustomFrameOpV2, 2> valid{{{}, IntOperation(0x1201, 1, -7)}};
     CHECK(store.InsertBatchAtomic(100, valid.data(), 2, 100) == FrameStoreResult::Inserted);
     CHECK(store.Contains(100) && store.Contains(101));
     CHECK(store.InsertBatchAtomic(100, valid.data(), 2, 100) == FrameStoreResult::Duplicate);
     CHECK(store.CanConsume(100));
 
+    store.Reset(150, FrameSlotState::ReceivedRemote);
+    const CustomFrameOpV2 float_one = FloatOperation(0x1201, 2, 1.0);
+    CHECK(store.Insert(150, float_one, 150) == FrameStoreResult::Inserted);
+    CHECK(store.Insert(150, float_one, 150) == FrameStoreResult::Duplicate);
+    const CustomFrameOpV2 next_float =
+        FloatOperation(0x1201, 2, std::nextafter(1.0, 2.0));
+    CHECK(next_float.payload_bits != float_one.payload_bits);
+    CHECK(store.Insert(150, next_float, 150) == FrameStoreResult::Conflict);
+
     LocalFrameSealer sealer;
     sealer.Reset(200);
-    CHECK(sealer.Queue(202, {0x1201, 3, 9}, 200) == FrameStoreResult::Inserted);
+    CHECK(sealer.Queue(202, IntOperation(0x1201, 3, 9), 200) ==
+          FrameStoreResult::Inserted);
     SealedFrameBatch batch{};
     CHECK(sealer.PrepareBatch(203, batch) == FrameStoreResult::Inserted);
     CHECK(batch.count == 4 && IsNoOp(batch.records[0]) && !IsNoOp(batch.records[2]));
@@ -512,9 +789,11 @@ void TestFrameStoreAtomicBatchAndSealer() {
 
 void TestDispatcherForAllPeerCounts() {
     for (std::uint16_t count = 2; count <= 4; ++count) {
-        std::array<CustomFrameOpV1, kMaximumPeerCount> operations{};
+        std::array<CustomFrameOpV2, kMaximumPeerCount> operations{};
         for (std::uint16_t slot = 0; slot < count; ++slot)
-            operations[slot] = {0x1201, static_cast<std::uint16_t>(slot), slot};
+            operations[slot] = slot % 2 == 0
+                ? IntOperation(0x1201, static_cast<std::uint16_t>(slot), slot)
+                : FloatOperation(0x1201, static_cast<std::uint16_t>(slot), slot + 0.5);
         MockHandlerInvoker invoker;
         MockOriginalDispatch original;
         const auto result = ExecuteDeterministicDispatch(
@@ -524,10 +803,10 @@ void TestDispatcherForAllPeerCounts() {
         for (std::uint16_t slot = 0; slot < count; ++slot) CHECK(invoker.slots[slot] == slot);
     }
 
-    std::array<CustomFrameOpV1, kMaximumPeerCount> operations{};
-    operations[0] = {0x1201, 1, 1};
-    operations[1] = {0x1201, 1, 2};
-    operations[2] = {0x1201, 1, 3};
+    std::array<CustomFrameOpV2, kMaximumPeerCount> operations{};
+    operations[0] = IntOperation(0x1201, 1, 1);
+    operations[1] = FloatOperation(0x1201, 1, 2.5);
+    operations[2] = IntOperation(0x1201, 1, 3);
     MockHandlerInvoker invoker;
     invoker.failing_slot = 1;
     MockOriginalDispatch original;
@@ -543,7 +822,7 @@ void TestGroupHandshakeAndCommittedTraffic() {
         Endpoints endpoints = MakeEndpoints(network, count);
         StartWarmup(network, endpoints);
         CompleteActivation(network, endpoints);
-        const CustomFrameOpV1 operation{0x1201, 1, 44};
+        const CustomFrameOpV2 operation = FloatOperation(0x1201, 1, 44.5);
         for (std::uint16_t recipient = 1; recipient < count; ++recipient)
             CHECK(endpoints[0]->engine.SendFrameBatchTo(recipient, 500, &operation, 1, true));
         CHECK(Pump(network, endpoints));
@@ -562,6 +841,13 @@ void TestGroupHandshakeAndCommittedTraffic() {
 }
 
 void TestGroupMismatchEarlyRecordAndFanoutRetry() {
+    {
+        MemoryNetwork network;
+        Endpoints endpoints = MakeEndpoints(network, 2);
+        endpoints[0]->config.capabilities &= ~kCapabilityTypedNumericPayload;
+        CHECK(!endpoints[0]->engine.Start(endpoints[0]->config, TestSession(), 1));
+        CHECK(endpoints[0]->engine.State() == RuntimeState::FailedPreActive);
+    }
     {
         MemoryNetwork network;
         Endpoints endpoints = MakeEndpoints(network, 2);
@@ -591,7 +877,7 @@ void TestGroupMismatchEarlyRecordAndFanoutRetry() {
         MemoryNetwork network;
         Endpoints endpoints = MakeEndpoints(network, 3);
         StartWarmup(network, endpoints);
-        const CustomFrameOpV1 operation{0x1201, 1, 1};
+        const CustomFrameOpV2 operation = IntOperation(0x1201, 1, 1);
         CHECK(endpoints[1]->engine.SendFrameBatchTo(2, 300, &operation, 1, false));
         CHECK(!Pump(network, endpoints));
         CHECK(endpoints[2]->engine.State() == RuntimeState::FailedPreActive);
@@ -601,7 +887,7 @@ void TestGroupMismatchEarlyRecordAndFanoutRetry() {
         Endpoints endpoints = MakeEndpoints(network, 4);
         StartWarmup(network, endpoints);
         CompleteActivation(network, endpoints);
-        const CustomFrameOpV1 operation{0x1201, 1, 5};
+        const CustomFrameOpV2 operation = FloatOperation(0x1201, 1, 5.5);
         const std::uint64_t sequence_before = endpoints[0]->engine.NextSendSequence(2);
         endpoints[0]->transport.fail_once_mask = 1u << 2;
         CHECK(endpoints[0]->engine.SendFrameBatchTo(1, 700, &operation, 1, true));
@@ -648,37 +934,51 @@ void TestMeshTransportAndTombstone() {
           RetiredPacketResult::Invalid);
 }
 
-void TestIpcV4Contract() {
-    static_assert(kIpcMagic == 0x464D5349u && kIpcAbiVersion == 4);
+void TestIpcV5Contract() {
+    static_assert(kIpcMagic == 0x364D5349u && kIpcAbiVersion == 5);
     static_assert(kIpcEventCapacity == 8192);
-    static_assert(sizeof(IpcEventV4) == 232);
-    static_assert(offsetof(IpcEventV4, recipient_slot) == 88);
-    static_assert(offsetof(SharedControlBlockV4, send_accepted) == 784);
-    static_assert(offsetof(SharedControlBlockV4, peer_count) == 864);
-    static_assert(offsetof(SharedControlBlockV4, events) == 1104);
-    static_assert(sizeof(SharedControlBlockV4) == 1901648);
+    static_assert(sizeof(IpcEventV5) == 240);
+    static_assert(offsetof(IpcEventV5, operation_frame) == 80);
+    static_assert(offsetof(IpcEventV5, recipient_slot) == 88);
+    static_assert(offsetof(IpcEventV5, payload_kind) == 96);
+    static_assert(offsetof(IpcEventV5, payload_bits) == 104);
+    static_assert(offsetof(IpcEventV5, message) == 112);
+    static_assert(offsetof(SharedControlBlockV5, send_accepted) == 784);
+    static_assert(offsetof(SharedControlBlockV5, peer_count) == 864);
+    static_assert(offsetof(SharedControlBlockV5, fanout_retry_count) == 1096);
+    static_assert(offsetof(SharedControlBlockV5, last_dispatch_payload_kind) == 1104);
+    static_assert(offsetof(SharedControlBlockV5, last_dispatch_payload_bits) == 1112);
+    static_assert(offsetof(SharedControlBlockV5, events) == 1120);
+    static_assert(sizeof(SharedControlBlockV5) == 1967200);
+    static_assert(static_cast<LONG>(ErrorCode::ManifestDerivedPortCollision) == 315);
+    static_assert(static_cast<LONG>(ErrorCode::FramePayloadInvalid) == 316);
+    const IpcEventV5 event{};
+    CHECK(event.payload_kind == 0 && event.reserved_m6 == 0 && event.payload_bits == 0);
     wchar_t mapping[64]{};
     BuildIpcMappingName(1234, mapping);
-    CHECK(std::wstring(mapping) == L"Local\\IsaacSyncV2.M5Fixed.1234");
+    CHECK(std::wstring(mapping) == L"Local\\IsaacSyncV2.M6.1234");
 }
 
 } // namespace
 
 int main() {
     TestPublicationAndRuntimeModules();
+    TestLuaNumericAdapter();
     TestHashesManifestRosterAndTokens();
-    TestProtocolV4AndLegacyGoldenVectors();
+    TestProtocolV5AndLegacyGoldenVectors();
+    TestTypedPayloadCanonicalizationAndDecoder();
     TestRosterCanonicalizationAndStability();
     TestFrameStoreAtomicBatchAndSealer();
     TestDispatcherForAllPeerCounts();
     TestGroupHandshakeAndCommittedTraffic();
     TestGroupMismatchEarlyRecordAndFanoutRetry();
     TestMeshTransportAndTombstone();
-    TestIpcV4Contract();
-    std::cout << "Isaac Sync V2/M5-fixed native tests passed\n"
+    TestIpcV5Contract();
+    std::cout << "Isaac Sync V2/M6 native tests passed\n"
               << "  protocol=" << kProtocolVersion << ", maxPeers=" << kMaximumPeerCount << "\n"
               << "  SidecarHeaderV1=" << sizeof(SidecarHeaderV1) << " bytes\n"
-              << "  IpcEventV4=" << sizeof(IpcEventV4) << " bytes\n"
-              << "  SharedControlBlockV4=" << sizeof(SharedControlBlockV4) << " bytes\n";
+              << "  CustomFrameOpV2=" << sizeof(CustomFrameOpV2) << " bytes\n"
+              << "  IpcEventV5=" << sizeof(IpcEventV5) << " bytes\n"
+              << "  SharedControlBlockV5=" << sizeof(SharedControlBlockV5) << " bytes\n";
     return 0;
 }

@@ -31,8 +31,8 @@ namespace isaac_sync::v2::runtime
 
     constexpr std::uint64_t kLuaCleanupTimeoutMs = 5000;
     constexpr std::uint32_t kSmokeVersion = 1;
-    constexpr std::uint16_t kSmokePort = 0x1201;
-    constexpr char kSmokeSyncId[] = "dev.isaacsync.v2.m5-fixed-multipeer-smoke";
+    constexpr std::uint16_t kSmokePort = 57458;
+    constexpr char kSmokeSyncId[] = "dev.isaacsync.v2.m6-typed-payload-smoke";
 
 
     using DispatchFn = std::uint32_t(__thiscall *)(void *, std::uint32_t);
@@ -41,6 +41,7 @@ namespace isaac_sync::v2::runtime
     using SteamPacketAvailableFn = bool(__thiscall *)(void *, std::uint32_t *, int);
     using SteamReceiveFn = bool(__thiscall *)(void *, void *, std::uint32_t, std::uint32_t *,
                                               std::uint64_t *, int);
+    constexpr int kLuaTypeNumber = 3;
     constexpr int kLuaTypeString = 4;
     constexpr int kLuaTypeTable = 5;
     constexpr int kLuaTypeFunction = 6;
@@ -51,6 +52,7 @@ namespace isaac_sync::v2::runtime
     struct LuaManifestEntry
     {
         char sync_id[97]{};
+        std::uint16_t sync_id_length = 0;
         std::uint32_t version = 0;
         std::uint16_t port = 0;
         int handler_ref = -2;
@@ -60,7 +62,7 @@ namespace isaac_sync::v2::runtime
     HMODULE g_main_module = nullptr;
     std::uint8_t *g_main_base = nullptr;
     HANDLE g_mapping = nullptr;
-    SharedControlBlockV4 *g_shared = nullptr;
+    SharedControlBlockV5 *g_shared = nullptr;
     FrameUpdateFn g_frame_update = nullptr;
     DispatchFn g_dispatch = nullptr;
     SteamContextInitFn g_steam_context_init = nullptr;
@@ -116,6 +118,7 @@ namespace isaac_sync::v2::runtime
     std::uint32_t g_manifest_count = 0;
     Hash256 g_manifest_hash{};
     volatile LONG g_manifest_frozen = 0;
+    ManifestInvalidLatch g_manifest_invalid{};
     volatile LONG g_start_requested = 0;
     volatile LONG g_lua_cleanup_pending = 0;
     volatile LONG g_lua_cleanup_complete = 0;
@@ -195,7 +198,7 @@ namespace isaac_sync::v2::runtime
 
     void FormatAnonymousPlayerMapping(const GroupRoster &roster, char (&buffer)[128])
     {
-        CopyText(buffer, sizeof(buffer), "M5-fixed roster");
+        CopyText(buffer, sizeof(buffer), "M6 roster");
         for (std::uint16_t slot = 0; slot < roster.peer_count; ++slot)
         {
             const std::size_t used = std::strlen(buffer);
@@ -375,7 +378,7 @@ namespace isaac_sync::v2::runtime
                                     : static_cast<std::uint32_t>(BackendKind::Unknown);
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::BackendMismatch,
                              "DORMANT：当前网络后端不受支持",
-                             "V2/M5-fixed 仅支持 backend 2 / SteamNetworking006");
+                             "V2/M6 仅支持 backend 2 / SteamNetworking006");
             return false;
         }
         g_shared->backend = static_cast<std::uint32_t>(BackendKind::Steam);
@@ -435,7 +438,7 @@ namespace isaac_sync::v2::runtime
                                         : ErrorCode::RosterShape;
             SetCompatibility(CompatibilityState::Unsupported, error,
                              "DORMANT：不支持当前玩家布局",
-                             "V2/M5-fixed 要求 2–4 个不同 SteamID64、本地身份唯一且玩家映射有效");
+                             "V2/M6 要求 2–4 个不同 SteamID64、本地身份唯一且玩家映射有效");
             return false;
         }
         const RosterStabilityResult stability =
@@ -576,7 +579,7 @@ namespace isaac_sync::v2::runtime
         switch (result)
         {
         case FrameStoreResult::InvalidOperation:
-            return ErrorCode::FrameUnknownPort;
+            return ErrorCode::FramePayloadInvalid;
         case FrameStoreResult::Window:
         case FrameStoreResult::Overflow:
             return ErrorCode::FrameWindow;
@@ -597,6 +600,18 @@ namespace isaac_sync::v2::runtime
                 return &g_manifest[index];
         }
         return nullptr;
+    }
+
+    void MarkManifestDerivedPortCollision()
+    {
+        g_manifest_invalid.Invalidate();
+        if (!g_shared)
+            return;
+        InterlockedExchange(&g_shared->error_code,
+                            static_cast<LONG>(ErrorCode::ManifestDerivedPortCollision));
+        CopyText(g_shared->error_detail, sizeof(g_shared->error_detail),
+                 "manifest has derived port collision");
+        PublishEvent(IpcEventType::Error, "manifest derived port collision");
     }
 
     std::uint64_t PeerTokenForSlot(std::uint32_t slot)
@@ -623,7 +638,7 @@ namespace isaac_sync::v2::runtime
     }
 
     void PublishOperationEvent(IpcEventType type, const char *text, std::uint32_t frame,
-                               std::uint32_t sender_slot, const CustomFrameOpV1 &operation,
+                               std::uint32_t sender_slot, const CustomFrameOpV2 &operation,
                                ErrorCode error = ErrorCode::None)
     {
         auto *event = BeginEvent(type);
@@ -637,7 +652,8 @@ namespace isaac_sync::v2::runtime
         event->recipient_slot = UINT32_MAX;
         event->port = operation.port;
         event->opcode = operation.opcode;
-        event->payload = operation.payload;
+        event->payload_kind = operation.payload_kind;
+        event->payload_bits = operation.payload_bits;
         CopyText(event->message, sizeof(event->message), text);
         CommitEvent(event);
     }
@@ -660,7 +676,7 @@ namespace isaac_sync::v2::runtime
                 const std::uint32_t frame = batch.first_frame + index;
                 const auto &operation = batch.records[index];
                 if (!IsCanonicalOperation(operation))
-                    return ErrorCode::FrameUnknownPort;
+                    return ErrorCode::FramePayloadInvalid;
                 if (!IsNoOp(operation) && !FindManifest(operation.port))
                     return ErrorCode::FrameUnknownPort;
                 const auto *existing = g_remote_stores[sender_slot].FindAny(frame);
@@ -1076,7 +1092,7 @@ namespace isaac_sync::v2::runtime
                                                 ? "HELLO：coordinator 已发送正式 HELLO"
                                                 : "DISCOVERING：等待 coordinator HELLO");
         PublishSessionFlags();
-        PublishEvent(IpcEventType::SyncHandshake, "正式 V2/M5-fixed group session 已启动",
+        PublishEvent(IpcEventType::SyncHandshake, "正式 V2/M6 group session 已启动",
                      g_local_slot, frame, 0, SessionToken(g_session->Session()));
         return true;
     }
@@ -1315,7 +1331,7 @@ namespace isaac_sync::v2::runtime
                                             next_receive);
             g_retired_roster = g_roster;
             PublishEvent(IpcEventType::GroupSessionEnded,
-                         "M5-fixed group session retired", g_roster.peer_count,
+                         "M6 group session retired", g_roster.peer_count,
                          g_roster.frozen_slot_mask, 0,
                          SessionToken(g_session->Session()));
         }
@@ -1352,8 +1368,13 @@ namespace isaac_sync::v2::runtime
         }
         if (g_shared)
         {
-            InterlockedExchange(&g_shared->error_code, static_cast<LONG>(ErrorCode::None));
-            CopyText(g_shared->error_detail, sizeof(g_shared->error_detail), "");
+            const bool manifest_invalid = g_manifest_invalid.IsInvalid();
+            InterlockedExchange(&g_shared->error_code,
+                                static_cast<LONG>(manifest_invalid
+                                    ? ErrorCode::ManifestDerivedPortCollision
+                                    : ErrorCode::None));
+            CopyText(g_shared->error_detail, sizeof(g_shared->error_detail),
+                     manifest_invalid ? "manifest has derived port collision" : "");
             InterlockedAnd(&g_shared->flags,
                            static_cast<LONG>(~(IpcFlagSessionBound | IpcFlagCoordinator |
                                                IpcFlagActivationCommitted)));
@@ -1391,6 +1412,10 @@ namespace isaac_sync::v2::runtime
             g_shared->last_dispatch_port = 0;
             g_shared->last_dispatch_opcode = 0;
             g_shared->last_dispatch_payload = 0;
+            g_shared->last_dispatch_payload_kind = 0;
+            g_shared->reserved_m6 = 0;
+            InterlockedExchange64(
+                reinterpret_cast<volatile LONG64 *>(&g_shared->last_dispatch_payload_bits), 0);
         }
         SetRuntimeState(manifest_mode == ManifestResetMode::Preserve
                             ? RuntimeState::Dormant
@@ -1459,9 +1484,19 @@ namespace isaac_sync::v2::runtime
         g_manifest_count = 0;
         g_manifest_hash.fill(0);
         InterlockedExchange(&g_manifest_frozen, 0);
+        const bool clear_collision_error =
+            g_manifest_invalid.Clear() && g_shared &&
+            InterlockedCompareExchange(&g_shared->error_code, 0, 0) ==
+                static_cast<LONG>(ErrorCode::ManifestDerivedPortCollision);
         InterlockedExchange(&g_start_requested, 0);
         if (g_shared)
         {
+            if (clear_collision_error)
+            {
+                InterlockedExchange(&g_shared->error_code,
+                                    static_cast<LONG>(ErrorCode::None));
+                CopyText(g_shared->error_detail, sizeof(g_shared->error_detail), "");
+            }
             g_shared->manifest_count = 0;
             std::memset(g_shared->manifest_hash, 0, sizeof(g_shared->manifest_hash));
             LONG flags = InterlockedCompareExchange(&g_shared->flags, 0, 0);
@@ -1563,7 +1598,7 @@ namespace isaac_sync::v2::runtime
         g_lua_state = state;
         if (g_shared)
             InterlockedOr(&g_shared->flags, IpcFlagLuaBound);
-        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync V2/M5-fixed 七项 API 已绑定");
+        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync V2/M6 七项 API 已绑定");
         return true;
     }
 
@@ -1579,40 +1614,54 @@ namespace isaac_sync::v2::runtime
         }
         if (g_manifest_count >= g_manifest.size())
             return LuaError(state, "manifest capacity reached");
-        if (g_lua_gettop(state) != 4 || g_lua_type(state, 1) != kLuaTypeString ||
-            g_lua_type(state, 4) != kLuaTypeFunction)
+        if (g_lua_gettop(state) != 3 || g_lua_type(state, 1) != kLuaTypeString ||
+            !g_lua_isinteger(state, 2) || g_lua_type(state, 3) != kLuaTypeFunction)
         {
-            return LuaError(state, "expected syncId, version, port, handler");
+            return LuaError(state, "expected syncId, version, handler");
         }
         std::size_t id_length = 0;
         const char *sync_id = g_lua_tolstring(state, 1, &id_length);
         int version_ok = 0;
-        int port_ok = 0;
         const std::int64_t version = g_lua_tointegerx(state, 2, &version_ok);
-        const std::int64_t port = g_lua_tointegerx(state, 3, &port_ok);
-        if (!sync_id || id_length == 0 || id_length > 96 || !version_ok || version < 0 ||
-            version > UINT32_MAX || !port_ok || port < 1 || port > UINT16_MAX)
+        if (!sync_id || !version_ok || version < 0 || version > UINT32_MAX)
         {
             return LuaError(state, "manifest argument out of range");
         }
+        const std::string candidate(sync_id, id_length);
+        std::uint16_t port = 0;
+        std::string derive_error;
+        if (!DerivePort(candidate, port, derive_error))
+            return LuaError(state, derive_error.c_str());
+        std::vector<ManifestEntry> existing;
+        existing.reserve(g_manifest_count);
         for (std::uint32_t index = 0; index < g_manifest_count; ++index)
         {
-            if (g_manifest[index].port == static_cast<std::uint16_t>(port))
-            {
-                return LuaError(state, "manifest port already registered");
-            }
+            existing.push_back({std::string(g_manifest[index].sync_id,
+                                            g_manifest[index].sync_id_length),
+                                g_manifest[index].version, g_manifest[index].port});
+        }
+        switch (ClassifyManifestRegistration(existing, candidate, port))
+        {
+        case ManifestRegistrationCheck::DuplicateSyncId:
+            return LuaError(state, "syncId already registered");
+        case ManifestRegistrationCheck::DerivedPortCollision:
+            MarkManifestDerivedPortCollision();
+            return LuaError(state, "derived port collision");
+        case ManifestRegistrationCheck::Available:
+            break;
         }
         auto &entry = g_manifest[g_manifest_count];
         std::memcpy(entry.sync_id, sync_id, id_length);
         entry.sync_id[id_length] = 0;
+        entry.sync_id_length = static_cast<std::uint16_t>(id_length);
         entry.version = static_cast<std::uint32_t>(version);
-        entry.port = static_cast<std::uint16_t>(port);
-        g_lua_pushvalue(state, 4);
+        entry.port = port;
+        g_lua_pushvalue(state, 3);
         entry.handler_ref = g_lua_ref(state, kLuaRegistryIndex);
         ++g_manifest_count;
         if (g_shared)
             g_shared->manifest_count = g_manifest_count;
-        g_lua_pushboolean(state, 1);
+        g_lua_pushinteger(state, port);
         return 1;
     }
 
@@ -1624,6 +1673,8 @@ namespace isaac_sync::v2::runtime
         }
         if (g_lua_gettop(state) != 0)
             return LuaError(state, "Start takes no arguments");
+        if (g_manifest_invalid.IsInvalid())
+            return LuaError(state, "manifest has derived port collision");
         if (InterlockedCompareExchange(&g_manifest_frozen, 0, 0))
         {
             g_lua_pushboolean(state, 1);
@@ -1720,7 +1771,7 @@ namespace isaac_sync::v2::runtime
 
     int RejectLuaSend(void *state, ErrorCode error, const char *message,
                       std::uint32_t target = UINT32_MAX,
-                      const CustomFrameOpV1 &operation = {})
+                      const CustomFrameOpV2 &operation = {})
     {
         if (g_shared)
         {
@@ -1750,26 +1801,35 @@ namespace isaac_sync::v2::runtime
             return RejectLuaSend(state, ErrorCode::LuaSendInactive, "sync inactive");
         }
         if (g_lua_gettop(state) != 3 || !g_lua_isinteger(state, 1) ||
-            !g_lua_isinteger(state, 2) || !g_lua_isinteger(state, 3))
+            !g_lua_isinteger(state, 2) || g_lua_type(state, 3) != kLuaTypeNumber)
         {
             return RejectLuaSend(state, ErrorCode::LuaSendArgument,
-                                 "expected integer port, opcode, payload");
+                                 "expected integer port, integer opcode, numeric payload");
         }
         int port_ok = 0;
         int opcode_ok = 0;
-        int payload_ok = 0;
         const std::int64_t port = g_lua_tointegerx(state, 1, &port_ok);
         const std::int64_t opcode = g_lua_tointegerx(state, 2, &opcode_ok);
-        const std::int64_t payload = g_lua_tointegerx(state, 3, &payload_ok);
-        if (!port_ok || !opcode_ok || !payload_ok || port < 1 || port > UINT16_MAX ||
-            opcode < 0 || opcode > UINT16_MAX || payload < INT32_MIN || payload > INT32_MAX)
+        if (!port_ok || !opcode_ok || port < 1 || port > UINT16_MAX ||
+            opcode < 0 || opcode > UINT16_MAX)
         {
             return RejectLuaSend(state, ErrorCode::LuaSendArgument,
                                  "send argument out of range");
         }
-        const CustomFrameOpV1 operation{static_cast<std::uint16_t>(port),
-                                        static_cast<std::uint16_t>(opcode),
-                                        static_cast<std::int32_t>(payload)};
+        CustomFrameOpV2 operation{};
+        const LuaNumericResult numeric = ReadLuaNumericPayload(
+            g_lua_adapter, state, 3, static_cast<std::uint16_t>(port),
+            static_cast<std::uint16_t>(opcode), operation);
+        if (numeric != LuaNumericResult::Success)
+        {
+            return RejectLuaSend(
+                state, ErrorCode::LuaSendArgument,
+                numeric == LuaNumericResult::IntegerRange
+                    ? "integer payload out of int32 range"
+                    : numeric == LuaNumericResult::FloatNotFinite
+                        ? "float payload must be finite"
+                        : "payload must be a Lua number");
+        }
         if (!FindManifest(operation.port))
         {
             return RejectLuaSend(state, ErrorCode::LuaSendPort,
@@ -1895,7 +1955,7 @@ namespace isaac_sync::v2::runtime
     {
     public:
         HandlerInvokeResult Invoke(std::uint32_t sender_slot,
-                                   const CustomFrameOpV1 &operation,
+                                   const CustomFrameOpV2 &operation,
                                    std::uint32_t frame) override
         {
             LuaManifestEntry *manifest = FindManifest(operation.port);
@@ -1919,12 +1979,18 @@ namespace isaac_sync::v2::runtime
                 {
                     g_lua_pushinteger(g_lua_state, sender_slot);
                     g_lua_pushinteger(g_lua_state, operation.opcode);
-                    g_lua_pushinteger(g_lua_state, operation.payload);
-                    g_lua_pushinteger(g_lua_state, frame);
-                    const int status = g_lua_pcallk(g_lua_state, 4, 0, 0, 0, nullptr);
-                    result = status == 0   ? HandlerInvokeResult::Success
-                             : status == 1 ? HandlerInvokeResult::YieldFailure
-                                           : HandlerInvokeResult::PcallFailure;
+                    if (!PushLuaNumericPayload(g_lua_adapter, g_lua_state, operation))
+                    {
+                        result = HandlerInvokeResult::LuaFailure;
+                    }
+                    else
+                    {
+                        g_lua_pushinteger(g_lua_state, frame);
+                        const int status = g_lua_pcallk(g_lua_state, 4, 0, 0, 0, nullptr);
+                        result = status == 0   ? HandlerInvokeResult::Success
+                                 : status == 1 ? HandlerInvokeResult::YieldFailure
+                                               : HandlerInvokeResult::PcallFailure;
+                    }
                 }
                 g_lua_settop(g_lua_state, top);
             }
@@ -1948,7 +2014,13 @@ namespace isaac_sync::v2::runtime
                 InterlockedExchange(&g_shared->last_dispatch_slot, static_cast<LONG>(sender_slot));
                 g_shared->last_dispatch_port = operation.port;
                 g_shared->last_dispatch_opcode = operation.opcode;
-                g_shared->last_dispatch_payload = operation.payload;
+                std::int32_t legacy_payload = 0;
+                DecodeInt32Payload(operation, legacy_payload);
+                g_shared->last_dispatch_payload = legacy_payload;
+                g_shared->last_dispatch_payload_kind = operation.payload_kind;
+                InterlockedExchange64(
+                    reinterpret_cast<volatile LONG64 *>(&g_shared->last_dispatch_payload_bits),
+                    static_cast<LONG64>(operation.payload_bits));
                 PublishOperationEvent(IpcEventType::SyncDispatch, "Lua handler dispatched",
                                       frame, sender_slot, operation);
             }
@@ -1996,11 +2068,11 @@ namespace isaac_sync::v2::runtime
         }
         else
         {
-            std::array<CustomFrameOpV1, kMaximumPeerCount> operations{};
+            std::array<CustomFrameOpV2, kMaximumPeerCount> operations{};
             bool complete = true;
             for (std::uint16_t slot = 0; slot < g_roster.peer_count; ++slot)
             {
-                const CustomFrameOpV1 *operation = slot == g_local_slot
+                const CustomFrameOpV2 *operation = slot == g_local_slot
                                                        ? g_local_sealer.Find(frame)
                                                        : g_remote_stores[slot].Find(frame);
                 if (!operation)
@@ -2035,7 +2107,7 @@ namespace isaac_sync::v2::runtime
                 InterlockedIncrement64(&g_shared->dispatch_failures);
                 InterlockedExchange(&g_shared->dispatch_guard_state,
                                     static_cast<LONG>(DispatchGuardState::Failed));
-                const CustomFrameOpV1 empty{};
+                const CustomFrameOpV2 empty{};
                 PublishOperationEvent(IpcEventType::SyncDispatchFailure,
                                       "deterministic dispatch failed", frame,
                                       UINT32_MAX, empty, failure);
@@ -2174,7 +2246,7 @@ namespace isaac_sync::v2::runtime
                                              static_cast<std::uint16_t>(remote_retired));
                             }
                             SetRuntimeState(RuntimeState::Active,
-                                             "ACTIVE：M5-fixed all-slot ready gate 与确定性分发已启用");
+                                             "ACTIVE：M6 typed all-slot ready gate 与确定性分发已启用");
                             PublishSessionFlags();
                         }
                         // The ready gate is required for every ACTIVE frame, not only
@@ -2325,7 +2397,7 @@ namespace isaac_sync::v2::runtime
         {
             FreeLibraryAndExitThread(g_module, static_cast<DWORD>(ErrorCode::MappingMissing));
         }
-        SetRuntimeState(RuntimeState::Initializing, "正在验证 Isaac Sync V2/M5-fixed 运行环境");
+        SetRuntimeState(RuntimeState::Initializing, "正在验证 Isaac Sync V2/M6 运行环境");
         InterlockedExchange(&g_shared->compatibility_state,
                             static_cast<LONG>(CompatibilityState::Checking));
         InterlockedExchange(&g_shared->online_frame, static_cast<LONG>(UINT32_MAX));
@@ -2340,6 +2412,10 @@ namespace isaac_sync::v2::runtime
                             static_cast<LONG>(DispatchGuardState::Idle));
         InterlockedExchange(&g_shared->last_dispatch_frame, static_cast<LONG>(UINT32_MAX));
         InterlockedExchange(&g_shared->last_dispatch_slot, static_cast<LONG>(UINT32_MAX));
+        g_shared->last_dispatch_payload_kind = 0;
+        g_shared->reserved_m6 = 0;
+        InterlockedExchange64(
+            reinterpret_cast<volatile LONG64 *>(&g_shared->last_dispatch_payload_bits), 0);
         g_shared->peer_count = 0;
         g_shared->local_slot = UINT32_MAX;
         g_shared->coordinator_slot = UINT32_MAX;
@@ -2410,7 +2486,7 @@ namespace isaac_sync::v2::runtime
         SetCompatibility(CompatibilityState::WaitingForSteam, ErrorCode::None,
                          "DORMANT：等待 Steam 联机环境与 Lua Register/Start");
         SetRuntimeState(RuntimeState::Dormant,
-                        "DORMANT：V2/M5-fixed 已加载，未启动 sidecar");
+                        "DORMANT：V2/M6 已加载，未启动 sidecar");
         return 0;
     }
 
@@ -2501,11 +2577,11 @@ extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
     InterlockedExchange(&g_unloading, 0);
     PublishEvent(IpcEventType::HookRestored,
                  "frame/dispatch call、Lua pcall IAT 与 Steam context IAT 已恢复");
-    PublishEvent(IpcEventType::SyncSummary, "V2/M5-fixed group session summary",
+    PublishEvent(IpcEventType::SyncSummary, "V2/M6 group session summary",
                  static_cast<std::uint64_t>(g_shared->records_sent),
                  static_cast<std::uint64_t>(g_shared->records_received));
-    PublishEvent(IpcEventType::Shutdown, "Isaac Sync V2/M5-fixed 已安全卸载");
-    SetRuntimeState(RuntimeState::Unloaded, "Isaac Sync V2/M5-fixed 已卸载");
+    PublishEvent(IpcEventType::Shutdown, "Isaac Sync V2/M6 已安全卸载");
+    SetRuntimeState(RuntimeState::Unloaded, "Isaac Sync V2/M6 已卸载");
     InterlockedExchange(&g_unloading, 1);
     g_session.reset();
     g_runtime_callbacks.reset();

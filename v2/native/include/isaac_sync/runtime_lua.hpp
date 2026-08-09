@@ -1,7 +1,10 @@
 #pragma once
 
+#include "protocol.hpp"
+
 #include <Windows.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -21,9 +24,11 @@ using LuaRawSetFn = void(__cdecl *)(void*, int);
 using LuaPushNilFn = void(__cdecl *)(void*);
 using LuaPushBooleanFn = void(__cdecl *)(void*, int);
 using LuaPushIntegerFn = void(__cdecl *)(void*, std::int64_t);
+using LuaPushNumberFn = void(__cdecl *)(void*, double);
 using LuaPushStringFn = const char*(__cdecl *)(void*, const char*);
 using LuaToStringFn = const char*(__cdecl *)(void*, int, std::size_t*);
 using LuaToIntegerFn = std::int64_t(__cdecl *)(void*, int, int*);
+using LuaToNumberFn = double(__cdecl *)(void*, int, int*);
 using LuaIsIntegerFn = int(__cdecl *)(void*, int);
 using LuaPushValueFn = void(__cdecl *)(void*, int);
 using LuaRefFn = int(__cdecl *)(void*, int);
@@ -43,9 +48,11 @@ struct LuaAdapter {
     LuaPushNilFn pushnil = nullptr;
     LuaPushBooleanFn pushboolean = nullptr;
     LuaPushIntegerFn pushinteger = nullptr;
+    LuaPushNumberFn pushnumber = nullptr;
     LuaPushStringFn pushstring = nullptr;
     LuaToStringFn tolstring = nullptr;
     LuaToIntegerFn tointegerx = nullptr;
+    LuaToNumberFn tonumberx = nullptr;
     LuaIsIntegerFn isinteger = nullptr;
     LuaPushValueFn pushvalue = nullptr;
     LuaRefFn ref = nullptr;
@@ -54,5 +61,34 @@ struct LuaAdapter {
     bool Resolve();
     bool IsResolved() const;
 };
+
+class ManifestInvalidLatch {
+public:
+    void Invalidate() noexcept {
+        invalid_.store(true, std::memory_order_release);
+    }
+    bool IsInvalid() const noexcept {
+        return invalid_.load(std::memory_order_acquire);
+    }
+    bool Clear() noexcept {
+        return invalid_.exchange(false, std::memory_order_acq_rel);
+    }
+
+private:
+    std::atomic<bool> invalid_{false};
+};
+
+enum class LuaNumericResult {
+    Success,
+    NotNumber,
+    IntegerRange,
+    FloatNotFinite,
+};
+
+LuaNumericResult ReadLuaNumericPayload(const LuaAdapter& adapter, void* state, int index,
+                                       std::uint16_t port, std::uint16_t opcode,
+                                       CustomFrameOpV2& output);
+bool PushLuaNumericPayload(const LuaAdapter& adapter, void* state,
+                           const CustomFrameOpV2& operation);
 
 } // namespace isaac_sync::v2::runtime

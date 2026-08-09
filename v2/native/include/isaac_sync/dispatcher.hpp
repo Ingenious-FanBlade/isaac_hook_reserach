@@ -21,7 +21,7 @@ class IHandlerInvoker {
 public:
     virtual ~IHandlerInvoker() = default;
     virtual HandlerInvokeResult Invoke(std::uint32_t sender_slot,
-                                       const CustomFrameOpV1& operation,
+                               const CustomFrameOpV2& operation,
                                        std::uint32_t frame) = 0;
 };
 
@@ -39,7 +39,7 @@ struct DispatchExecutionResult {
 
 DispatchExecutionResult ExecuteDeterministicDispatch(
     std::uint32_t frame,
-    const std::array<CustomFrameOpV1, kMaximumPeerCount>& operations,
+    const std::array<CustomFrameOpV2, kMaximumPeerCount>& operations,
     std::uint16_t peer_count,
     IHandlerInvoker& invoker, IOriginalDispatch& original,
     void* self, std::uint32_t argument);

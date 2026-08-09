@@ -22,10 +22,10 @@ struct FrameSlotV2 {
     std::uint32_t absolute_frame = 0;
     FrameSlotState state = FrameSlotState::Empty;
     std::uint8_t reserved[3]{};
-    CustomFrameOpV1 operation{};
+    CustomFrameOpV2 operation{};
 };
 
-static_assert(sizeof(FrameSlotV2) == 16, "frame slot layout changed");
+static_assert(sizeof(FrameSlotV2) == 24, "frame slot layout changed");
 static_assert(offsetof(FrameSlotV2, state) == 4, "frame slot state offset changed");
 static_assert(offsetof(FrameSlotV2, operation) == 8, "frame slot operation offset changed");
 
@@ -45,25 +45,25 @@ enum class FrameStoreResult {
 struct SealedFrameBatch {
     std::uint32_t first_frame = 0;
     std::uint16_t count = 0;
-    std::array<CustomFrameOpV1, kMaxBatchRecords> records{};
+    std::array<CustomFrameOpV2, kMaxBatchRecords> records{};
 };
 
 class FrameStore {
 public:
     void Reset(std::uint32_t first_frame, FrameSlotState insertion_state);
-    FrameStoreResult Insert(std::uint32_t frame, const CustomFrameOpV1& operation,
+    FrameStoreResult Insert(std::uint32_t frame, const CustomFrameOpV2& operation,
                             std::uint32_t current_frame);
-    FrameStoreResult InsertAs(std::uint32_t frame, const CustomFrameOpV1& operation,
+    FrameStoreResult InsertAs(std::uint32_t frame, const CustomFrameOpV2& operation,
                               std::uint32_t current_frame, FrameSlotState state);
     FrameStoreResult InsertBatchAtomic(std::uint32_t first_frame,
-                                       const CustomFrameOpV1* operations,
+                                       const CustomFrameOpV2* operations,
                                        std::uint16_t count,
                                        std::uint32_t current_frame);
     FrameStoreResult Transition(std::uint32_t frame, FrameSlotState expected,
                                 FrameSlotState desired);
     bool Contains(std::uint32_t frame) const;
-    const CustomFrameOpV1* Find(std::uint32_t frame) const;
-    const CustomFrameOpV1* FindAny(std::uint32_t frame) const;
+    const CustomFrameOpV2* Find(std::uint32_t frame) const;
+    const CustomFrameOpV2* FindAny(std::uint32_t frame) const;
     FrameSlotState StateOf(std::uint32_t frame) const;
     bool CanInsertAt(std::uint32_t frame) const;
     bool CanConsume(std::uint32_t frame) const;
@@ -78,7 +78,7 @@ public:
 
 private:
     FrameStoreResult ValidateInsertAs(std::uint32_t frame,
-                                      const CustomFrameOpV1& operation,
+                                      const CustomFrameOpV2& operation,
                                       std::uint32_t current_frame,
                                       FrameSlotState state) const;
     void AdvanceThrough();
@@ -93,12 +93,12 @@ private:
 class LocalFrameSealer {
 public:
     void Reset(std::uint32_t first_frame);
-    FrameStoreResult Queue(std::uint32_t frame, const CustomFrameOpV1& operation,
+    FrameStoreResult Queue(std::uint32_t frame, const CustomFrameOpV2& operation,
                            std::uint32_t current_frame);
     FrameStoreResult PrepareBatch(std::uint32_t seal_target, SealedFrameBatch& output) const;
     FrameStoreResult CommitBatch(const SealedFrameBatch& batch);
     bool Contains(std::uint32_t frame) const { return store_.Contains(frame); }
-    const CustomFrameOpV1* Find(std::uint32_t frame) const { return store_.Find(frame); }
+    const CustomFrameOpV2* Find(std::uint32_t frame) const { return store_.Find(frame); }
     FrameStoreResult Consume(std::uint32_t frame);
     bool CanConsume(std::uint32_t frame) const { return store_.CanConsume(frame); }
     std::uint32_t RetireBefore(std::uint32_t first_retained_frame) {
@@ -144,8 +144,6 @@ private:
     std::uint64_t last_duration_ms_ = 0;
 };
 
-bool IsNoOp(const CustomFrameOpV1& operation);
-bool IsCanonicalOperation(const CustomFrameOpV1& operation);
 FrameStoreResult ComputeSendTarget(std::uint32_t online_frame, std::uint16_t lead_frames,
                                    std::uint32_t next_unsealed_frame, bool exhausted,
                                    std::uint32_t& target);

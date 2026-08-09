@@ -8,10 +8,10 @@
 
 namespace isaac_sync::v2 {
 
-constexpr std::uint32_t kIpcMagic = 0x464D5349u; // ISMF
-constexpr std::uint32_t kIpcAbiVersion = 4;
+constexpr std::uint32_t kIpcMagic = 0x364D5349u; // ISM6
+constexpr std::uint32_t kIpcAbiVersion = 5;
 constexpr std::uint32_t kIpcEventCapacity = 8192;
-constexpr wchar_t kIpcMappingPrefix[] = L"Local\\IsaacSyncV2.M5Fixed.";
+constexpr wchar_t kIpcMappingPrefix[] = L"Local\\IsaacSyncV2.M6.";
 
 enum class RuntimeState : LONG {
     Empty = 0,
@@ -98,6 +98,8 @@ enum class ErrorCode : LONG {
     GroupActivationMismatch = 312,
     GroupFanoutTimeout = 313,
     GroupCoordinatorLost = 314,
+    ManifestDerivedPortCollision = 315,
+    FramePayloadInvalid = 316,
 };
 
 enum class BackendKind : std::uint32_t {
@@ -170,7 +172,7 @@ enum class TestCommandResult : LONG {
 
 #pragma pack(push, 8)
 
-struct alignas(8) IpcEventV4 {
+struct alignas(8) IpcEventV5 {
     volatile LONG64 sequence;
     LONG64 qpc;
     std::uint32_t type;
@@ -190,11 +192,13 @@ struct alignas(8) IpcEventV4 {
     std::uint32_t recipient_slot;
     std::uint16_t port;
     std::uint16_t opcode;
-    std::int32_t payload;
+    std::uint32_t payload_kind;
+    std::uint32_t reserved_m6;
+    std::uint64_t payload_bits;
     char message[128];
 };
 
-struct alignas(8) SharedControlBlockV4 {
+struct alignas(8) SharedControlBlockV5 {
     std::uint32_t magic;
     std::uint32_t abi_version;
     std::uint32_t struct_size;
@@ -272,7 +276,10 @@ struct alignas(8) SharedControlBlockV4 {
     volatile LONG64 records_received_by_slot[4];
     volatile LONG64 handler_invocations_by_slot[4];
     volatile LONG64 fanout_retry_count;
-    IpcEventV4 events[kIpcEventCapacity];
+    std::uint32_t last_dispatch_payload_kind;
+    std::uint32_t reserved_m6;
+    std::uint64_t last_dispatch_payload_bits;
+    IpcEventV5 events[kIpcEventCapacity];
 };
 
 #pragma pack(pop)
@@ -283,22 +290,28 @@ inline void BuildIpcMappingName(DWORD process_id, wchar_t (&buffer)[64]) {
 }
 
 static_assert(sizeof(void*) == 4, "Isaac Sync V2 native code must be Win32");
-static_assert(sizeof(IpcEventV4) == 232, "IPC ABI 4 event layout changed");
-static_assert(offsetof(IpcEventV4, operation_frame) == 80, "IPC operation frame moved");
-static_assert(offsetof(IpcEventV4, sender_slot) == 84, "IPC sender slot moved");
-static_assert(offsetof(IpcEventV4, recipient_slot) == 88, "IPC recipient slot moved");
-static_assert(offsetof(IpcEventV4, port) == 92, "IPC port moved");
-static_assert(offsetof(IpcEventV4, message) == 100, "IPC message moved");
-static_assert(offsetof(SharedControlBlockV4, write_sequence) == 40, "IPC common header changed");
-static_assert(offsetof(SharedControlBlockV4, send_accepted) == 784, "IPC M4 fields moved");
-static_assert(offsetof(SharedControlBlockV4, peer_count) == 864, "IPC peer count moved");
-static_assert(offsetof(SharedControlBlockV4, peer_tokens) == 888, "IPC peer tokens moved");
-static_assert(offsetof(SharedControlBlockV4, received_through_by_slot) == 920,
+static_assert(sizeof(IpcEventV5) == 240, "IPC ABI 5 event layout changed");
+static_assert(offsetof(IpcEventV5, operation_frame) == 80, "IPC operation frame moved");
+static_assert(offsetof(IpcEventV5, sender_slot) == 84, "IPC sender slot moved");
+static_assert(offsetof(IpcEventV5, recipient_slot) == 88, "IPC recipient slot moved");
+static_assert(offsetof(IpcEventV5, port) == 92, "IPC port moved");
+static_assert(offsetof(IpcEventV5, payload_kind) == 96, "IPC payload kind moved");
+static_assert(offsetof(IpcEventV5, payload_bits) == 104, "IPC payload bits moved");
+static_assert(offsetof(IpcEventV5, message) == 112, "IPC message moved");
+static_assert(offsetof(SharedControlBlockV5, write_sequence) == 40, "IPC common header changed");
+static_assert(offsetof(SharedControlBlockV5, send_accepted) == 784, "IPC M4 fields moved");
+static_assert(offsetof(SharedControlBlockV5, peer_count) == 864, "IPC peer count moved");
+static_assert(offsetof(SharedControlBlockV5, peer_tokens) == 888, "IPC peer tokens moved");
+static_assert(offsetof(SharedControlBlockV5, received_through_by_slot) == 920,
               "IPC receive progress moved");
-static_assert(offsetof(SharedControlBlockV4, fanout_retry_count) == 1096,
+static_assert(offsetof(SharedControlBlockV5, fanout_retry_count) == 1096,
               "IPC fanout retry count moved");
-static_assert(offsetof(SharedControlBlockV4, events) == 1104,
-              "IPC ABI 4 event offset changed");
-static_assert(sizeof(SharedControlBlockV4) == 1901648, "IPC ABI 4 mapping size changed");
+static_assert(offsetof(SharedControlBlockV5, last_dispatch_payload_kind) == 1104,
+              "IPC M6 dispatch kind moved");
+static_assert(offsetof(SharedControlBlockV5, last_dispatch_payload_bits) == 1112,
+              "IPC M6 dispatch bits moved");
+static_assert(offsetof(SharedControlBlockV5, events) == 1120,
+              "IPC ABI 5 event offset changed");
+static_assert(sizeof(SharedControlBlockV5) == 1967200, "IPC ABI 5 mapping size changed");
 
 } // namespace isaac_sync::v2

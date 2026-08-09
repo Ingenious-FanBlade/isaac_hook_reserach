@@ -4,20 +4,20 @@
 
 当前供 Mod 适配测试的接口是 **V2/M5-fixed**：protocol v4、2–4 个 Steam peer、固定整数 payload，以及冻结的 `senderSlot -> Isaac.GetPlayer(index)` 映射。M5-fixed 已完成 2 peer 正序与反序实机运行，但收集到的退场日志仍因 lead-frame 尾部未排空和会话后的 Lua cleanup 超时而未通过完整 `--analyze-group` 门禁；3/4 peer 只有离线排列测试，尚无实机证据。
 
-旧 **V2/M5** 是 protocol v3，不包含玩家映射 API。本文也包含 **V2/M6 设计预览**；M6 使用 protocol v5、派生 port 和浮点 payload，尚未包含在 M5-fixed DLL 中。不要在同一联机会话混用 M4、M5、M5-fixed 或未来 M6 的 DLL、Injector 与 Mod。
+旧 **V2/M5** 是 protocol v3，不包含玩家映射 API。`codex/dll` 当前包含 **V2/M6 Native candidate**：protocol v5、派生 port、浮点 payload，并保留 M5-fixed 玩家映射；Rust/GPUI 注入器仍需由 `codex/injector` 按交接文档同步。不要在同一联机会话混用 M4、M5、M5-fixed 或 M6 的 DLL、Injector 与 Mod。
 
-完整协议规则以 [M5-fixed 设计](custom-sync-v2-m5-fixed-design.md) 为准；旧接口见 [M5 设计](custom-sync-v2-m5-design.md)，M6 的未来契约见 [M6 设计](custom-sync-v2-m6-design.md)。
+当前适配协议规则以 [M5-fixed 设计](custom-sync-v2-m5-fixed-design.md) 为准；旧接口见 [M5 设计](custom-sync-v2-m5-design.md)，已落地的 Native M6 契约见 [M6 设计](custom-sync-v2-m6-design.md)，Rust 同步要求见 [M6 注入器适配交接](custom-sync-v2-m6-injector-adaptation.md)。
 
 ## 版本选择
 
-| 项目 | 旧 M5 | 当前 M5-fixed（适配测试） | M6（设计中） |
+| 项目 | 旧 M5 | 当前 M5-fixed（适配测试） | M6 Native candidate |
 | --- | --- | --- | --- |
 | protocol / IPC | v3 / ABI 4 | v4 / ABI 4 | v5 / ABI 5 |
 | `Register` | `Register(syncId, version, port, handler)` | 同 M5 | `Register(syncId, version, handler)` |
 | `Register` 成功值 | `true` | `true` | 派生出的 port |
-| 玩家映射 | 无 | `GetPlayerIndexForSlot(senderSlot)` | 尚待 M6 设计衔接 |
+| 玩家映射 | 无 | `GetPlayerIndexForSlot(senderSlot)` | 保留并进入 roster/handshake hash |
 | payload | 严格 `int32` Lua integer | 严格 `int32` Lua integer | `int32` Lua integer 或 finite binary64 Lua float |
-| 产物 | `out/M5` | `out/M5-fixed` | 计划为 `out/M6` |
+| 产物 | `out/M5` | `out/M5-fixed` | Native/Tests 已迁移到 `out/M6`；注入器待同步 |
 
 本文的“当前 API”章节只描述 M5-fixed。M6 预览不改变 M5-fixed 的适配方式；旧 M5 Mod 若需要把 operation 作用到具体玩家，必须先迁移到 M5-fixed，不能继续把 `senderSlot` 直接传给 `Isaac.GetPlayer`。
 
@@ -280,9 +280,9 @@ mod:AddCallback(ModCallbacks.MC_POST_UPDATE, mod.PostUpdate)
 
 不要根据错误字符串做协议逻辑分支；错误文本供诊断使用，稳定的应用逻辑应基于返回值、`IsActive()` 和你自己的 Mod 状态。
 
-## M6 API 预览（尚未实现）
+## M6 Native candidate API
 
-当前 M6 设计仍列出六项 API，并改变 `Register`、扩展 `Send` payload；它尚未完成与 M5-fixed 玩家映射 API 的设计衔接。以下代码只能在未来 M6 DLL、M6 Injector 和 M6 Mod 同时部署时使用，M5-fixed Mod 不应据此假设未来 M6 一定保留或删除 `GetPlayerIndexForSlot`：
+M6 保留 M5-fixed 的七项 API，只改变 `Register` 并扩展 `Send` payload。以下代码必须在 M6 DLL、完成 ABI 5 适配的 M6 `IssacOnlineSync` 和 M6 Mod 同时部署后使用：
 
 ```lua
 local port, err = Isaac.Sync.Register(
@@ -297,11 +297,13 @@ M6 将从 `syncId` 原始 UTF-8 字节派生非零 `uint16` port；Mod 不再传
 
 M6 中 `Send` 仍要求 port/opcode 为严格 Lua integer。payload 按 Lua 5.3 数值子类型编码：`1` 是 `Int32`，`1.0` 是 `Float64`。Float64 只接受有限值，NaN/Infinity 被拒绝，`-0.0` 会在发送前规范为 `+0.0`。handler 以同一签名收到相同的 Lua integer 或 float 子类型。
 
+`GetPlayerIndexForSlot` 在 M6 中保持 M5-fixed 的参数、返回值与生命周期契约。M6 roster/handshake 继续覆盖冻结玩家顺序，因此 Mod 不得把 sender slot 直接当作 `Isaac.GetPlayer` 索引。
+
 M6 不支持 Float32、NaN、Infinity、保留负零、字符串/table/blob payload、多条同 frame operation 或 RPC。详细的 wire、ABI、JSONL 和测试契约见 [M6 设计](custom-sync-v2-m6-design.md)。
 
 ## 确定性编程清单
 
-- 把 `syncId`、version、opcode 和 M5-fixed port 当作联机协议的一部分；修改后必须让所有 endpoint 同步更新。
+- 把 `syncId`、version、opcode 和派生 port 规则当作联机协议的一部分；M5-fixed 的手工 port 在迁移 M6 后删除，修改协议字段时必须让所有 endpoint 同步更新。
 - 所有端启用相同 Mod 集和相同版本，并确保全部 `Register` 都在 `Start` 前完成；注册顺序可以不同，但不能让条件分支改变最终 manifest。
 - `Send` 是未来帧提交，不是即时远程调用；不要依赖 handler 的返回值。
 - `senderSlot` 是 canonical Steam sender slot，不是玩家索引；对玩家执行行为前必须通过本 session 的 `GetPlayerIndexForSlot` 映射。

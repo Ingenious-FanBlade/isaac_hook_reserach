@@ -2,9 +2,9 @@
 
 ## 文档定位
 
-本文只描述相对 [V2/M5 多 Steam Peer 确定性同步设计](custom-sync-v2-m5-design.md) 的 M6 增量。M5 已验证的 2–4 peer 固定 roster、slot 0 协调端、full-mesh transport、群组 activation barrier、逐有向链路 sequence、原子 FrameStore、fan-out transaction、all-slot ready gate、按 sender slot 升序分发、session tombstone、正常新局 reset 和安全卸载规则继续有效；本文没有明确替换的内容一律保持 M5 定义。
+本文描述当前 [V2/M5-fixed 玩家主体映射设计](custom-sync-v2-m5-fixed-design.md) 之上的 M6 增量。M5 的 2–4 peer full-mesh 同步规则与 M5-fixed 冻结的 `senderSlot -> Isaac.GetPlayer(index)` 映射继续有效；本文没有明确替换的内容一律保持 M5-fixed 当前实现。
 
-M6 只完成两个产品目标：
+M6 完成两个新增产品目标，同时保留 M5-fixed 玩家映射：
 
 1. `CustomFrameOp` 在既有 `int32` payload 之外增加 IEEE-754 binary64 payload，并在所有端保留 Lua integer/float 子类型；
 2. Lua Mod 不再手工分配 port，`Isaac.Sync.Register` 根据规范 `syncId` 派生稳定的非零 `uint16` port 并返回给调用方。
@@ -17,18 +17,21 @@ M6 是独立发布里程碑，不是 M5 的兼容模式。M4/M5 的 wire、IPC�
 
 | 项目 | M6 行为 |
 | --- | --- |
-| 工程 | 继续使用 `v2/IsaacSyncV2.sln` 与既有三个项目，不建立 V3 solution |
-| 输出 | `out/M6/<Configuration>/`；不得覆盖 `out/M5/`、`out/M4/` 或 `out/v2/` |
-| 产品 | `IsaacSyncV2.Native.dll`、`IsaacSyncV2.Injector.exe`，以 M6 输出目录、fingerprint 和 IPC 隔离 |
+| 工程 | Native 分支只构建 `v2/native` 与 `v2/native-tests` 项目；注入器同步后再恢复完整 solution 门禁 |
+| 输出 | `out/M6/<Configuration>/`；不得覆盖 `out/M5-fixed/`、`out/M5/`、`out/M4/` 或 `out/v2/` |
+| 产品 | `IsaacSyncV2.Native.dll`、`IssacOnlineSync.exe`、`IssacOnlineSync.Helper.x86.exe`，以 M6 输出目录、fingerprint 和 IPC 隔离 |
 | Native 命名空间 | 继续为 `isaac_sync::v2` |
 | 游戏与网络 | 已验证 x86 `isaac-ng.exe`、Steam backend `2`、2–4 个 Steam peer、每 peer 一个玩家 |
 | transport | `SteamNetworking006`、可靠模式 `2`、channel `0xFD`；不修改 Steam 虚表或原版 channel `0` |
 | topology | M5 full mesh；slot 0 只协调群组握手，不中继其它 slot 的 FRAME_BATCH |
 | protocol | version `5`、magic `ISCS`；生产 decoder 不接受 protocol v1/v2/v3/v4 |
 | IPC | ABI `5`、magic `ISM6`、映射 `Local\\IsaacSyncV2.M6.<pid>` |
+| Lua API | M5-fixed 七项 API；`Register` 改为派生 port，`Send` 增加 typed payload |
 | Lua payload | 每个 sender slot/frame 最多一个 `Int32` 或 `Float64` operation |
 
 M6 与 M5/M5-fixed 继续使用相同 Steam channel，因此所有端必须在进入联机前部署字节相同的 M6 Release DLL 与 Mod。收到 protocol v1/v2/v3/v4、未知 protocol、错误 record size、未知 payload kind、不同 build/manifest/roster/capability 或旧版本 packet 时必须 fail closed；不得协商整数降级、忽略浮点字段或让部分 peer 继续 ACTIVE。
+
+当前实现采用分支交接：`codex/dll` 只修改 Native、Native.Tests、smoke Mod 与契约文档，不修改 `v2/online-sync`；`codex/injector` 按适配交接文档同步 Rust/GPUI、JSONL、analyzer、fixture 和 M6 输出。两个分支合并前的 Native DLL 不能与仍创建 ABI 4/M5-fixed mapping 的旧注入器配套运行。
 
 build fingerprint 与 handshake hash 必须纳入产品标识 `IsaacSyncV2-M6`、protocol `5`、IPC ABI `5`、channel `0xFD`、`CustomFrameOpV2` size `16`、payload kind mask、最大 wire packet `312`、最大 peer 数 `4`、full-mesh topology ID、Hook build/callsite 信息和 required capability mask。v1/v2/v3/v4 golden vectors 只作为 decoder 回归数据保留，生产 decoder 对它们固定返回 version failure。
 
@@ -139,7 +142,7 @@ bit 2  SenderCommittedFrameBatch
 bit 3  TypedNumericPayload
 ```
 
-required mask 固定为 `0b1111`。握手域改为 `IsaacSyncV2/M6/handshake-v5`；M5 handshake 的字段顺序保持不变，protocol、build hash、manifest hash和 capability mask 的变化完成版本隔离。peer token 域改为 `IsaacSyncV2/M6/peer-token`，roster hash 算法保持 M5。
+required mask 固定为 `0b1111`。握手域改为 `IsaacSyncV2/M6/handshake-v5`；握手继续覆盖 M5-fixed 的玩家顺序映射。peer token 域改为 `IsaacSyncV2/M6/peer-token`，roster 域改为 `IsaacSyncV2/M6/roster-v5`，并继续对排序 Steam roster 与原始游戏玩家顺序共同取 hash。
 
 ## Typed Payload 规范
 
@@ -189,7 +192,7 @@ all-slot ready、原子 Consume、stall timeout、ABORT/GOODBYE 和旧 session p
 
 ## Lua 公开契约与确定性分发
 
-M6 仍暴露六项 API：
+M6 暴露 M5-fixed 的七项 API：
 
 ```lua
 Isaac.Sync.Register(syncId, version, handler) -> port | nil, error
@@ -197,6 +200,7 @@ Isaac.Sync.Start()                             -> true | nil, error
 Isaac.Sync.IsActive()                          -> boolean
 Isaac.Sync.GetLocalSlot()                      -> 0..peerCount-1 | nil
 Isaac.Sync.GetPeerCount()                      -> 2..4 | nil
+Isaac.Sync.GetPlayerIndexForSlot(senderSlot)   -> 0..peerCount-1 | nil[, error]
 Isaac.Sync.Send(port, opcode, payload)         -> targetFrame | nil, error
 ```
 
@@ -274,7 +278,7 @@ ABI 4 的 `last_dispatch_payload:int32` 仍位于 offset 860：Int32 时写实�
 1120 + 8192 * 240 = 1,967,200 bytes
 ```
 
-C++ static assertions 与 C# self-test 必须锁定 magic、ABI、mapping size、event offset/size/capacity 和所有 M6 字段 offset。publish 时先写 payload、清零 padding，最后 release-publish sequence；Injector 读取前后两次核对 sequence 的规则不变。
+C++ static assertions 与 Rust self-test 必须锁定 magic、ABI、mapping size、event offset/size/capacity 和所有 M6 字段 offset。publish 时先写 payload、清零 padding，最后 release-publish sequence；Injector 读取前后两次核对 sequence 的规则不变。
 
 M6 JSONL 文件名为 `isaac-sync-v2-m6-<pid>-<timestamp>.jsonl`。每个 event 增加或替换为：
 
@@ -288,15 +292,15 @@ M6 JSONL 文件名为 `isaac-sync-v2-m6-<pid>-<timestamp>.jsonl`。每个 event 
 
 `payloadBits` 固定为 16 个小写十六进制字符、无 `0x`；Int32 使用规范 64-bit bits，None 为全零。`payload` 对 Int32 为 JSON integer、Float64 为可 round-trip 的有限 JSON number、None 为 `null`。JSONL/analyzer 的一致性依据是 kind/bits，不以浮点文本或解析后的近似值配对。
 
-GUI 显示最后 dispatch 的类型、可读值和 bits，例如 `float64 1.5 [3ff8000000000000]`；port 仍显示四位十六进制。GUI 不增加手工 port、Start、Send、payload 或 roster 控件。
+GUI 显示最后 dispatch 的类型、可读值和 bits，例如 `float64 1.5 [3ff8000000000000]`；port 仍显示四位十六进制。GUI 不增加手工 port、Start、Send、payload 或 roster 控件。Rust/GPUI 侧的逐字段适配契约见 [M6 注入器适配交接](custom-sync-v2-m6-injector-adaptation.md)。
 
 ## Group Analyzer
 
 M6 继续使用：
 
 ```text
-IsaacSyncV2.Injector.exe --analyze-group <log1> <log2> [log3] [log4]
-IsaacSyncV2.Injector.exe --analyze-pair <logA> <logB>
+IssacOnlineSync.exe --analyze-group <log1> <log2> [log3] [log4]
+IssacOnlineSync.exe --analyze-pair <logA> <logB>
 ```
 
 analyzer 只接受 2–4 份 M6/ABI 5 日志，不与 M5 日志混合。M5 的 roster、slot、session、逐有向 packet sequence、fan-out、all-slot dispatch 和 event gap 校验全部保留。每条非空 operation 的 identity 扩展为：
@@ -307,6 +311,8 @@ analyzer 只接受 2–4 份 M6/ABI 5 日志，不与 M5 日志混合。M5 的 r
 ```
 
 每次成功 operation 仍必须对应 `1 accepted + 1 logical sealed + (N-1) received + N dispatched`。任一端 payload kind/bits 不同、Float64 文本相同但 bits 不同、非规范 bits、缺失 typed 字段或 analyzer 观察到未知 kind 时失败。port 派生算法由 native golden vectors锁定；实机 group analyzer 通过共同 manifest hash 与实际 operation port 验证各端使用同一注册结果，不从日志中的显示文本反推 syncId。
+
+typed smoke 首次 ACTIVE 会故意产生三条 `LuaSendRejected/LuaSendArgument`，分别验证 NaN 与正负 Infinity。M6 analyzer 只允许这类本地、未分配 operation frame 的参数拒绝事件作为 API 合约探针；其它 rejection、任一 fatal/pre-active failure 或带有已分配 operation identity 的拒绝仍导致验收失败。
 
 ## M6 Typed Payload Smoke Mod
 
@@ -343,14 +349,14 @@ Mod 不读取本地时间或 RNG，不创建实体、不修改房间/角色/存�
 
 ### IPC、GUI 与 Analyzer Self-test
 
-- C++/C# 锁定 IPC ABI 5 的 `1967200/1120/240/8192`、所有字段 offset、event padding 零值、publish/commit wrap、M6 mapping 创建/重连和 M4/M5 mapping 隔离。
+- C++ 先锁定 IPC ABI 5 的 `1967200/1120/240/8192`、所有字段 offset 与 event padding 零值；Rust 注入器同步后再锁定 publish/commit wrap、M6 mapping 创建/重连和 M4/M5/M5-fixed mapping 隔离。
 - JSON round-trip 覆盖 Int32、正负 Float64、正零、次正规和最大有限值；读取后 payload bits 必须逐 bit 相同，analyzer 不依赖 locale 或显示精度。
 - GUI synthetic snapshot 覆盖 None/Int32/Float64 last dispatch、peer count 2/3/4、未知 slot 和既有群组统计。
 - group analyzer 合成 2/3/4 端 mixed-payload PASS 日志，并分别注入 kind mismatch、单 bit payload mismatch、文本相同/bits 不同、缺 typed 字段、未知 kind、缺 receive/dispatch、packet gap 和 slot 顺序错误；验证退出码 0/1/2。
 
 ### 构建与真实联机
 
-1. 构建 Debug/Release Win32 Native.Tests 与 Injector `--self-test`，确认零 warning/error，三个交付文件只进入 `out/M6/<Configuration>`，M4/M5 产物不被覆盖。
+1. `codex/dll` 构建 Debug/Release Win32 Native 与 Native.Tests，确认零 warning/error，且只写 `out/M6/<Configuration>`；`IssacOnlineSync --self-test`、主程序和 x86 Helper 的 M6 输出由注入器同步分支补齐。
 2. 分别执行 2、3、4 peer 会话，全部部署相同 M6 Release DLL 与 typed smoke Mod；确认 protocol 5、ABI 5、派生 port、manifest、roster、slot、session 和 activation 在所有端一致。
 3. 每组连续运行至少 3000 ACTIVE frame；每个 sender slot 至少成功分发 1000 条 Int32 和 1000 条 Float64 operation，所有端对每个 sender 的 Lua type、ordinal、port、kind 和 bits 无 gap、重复或差异。
 4. 在每一个 endpoint 分别执行三次 250 ms receive delay。stall 期间 frame、typed batch、每条有向 sequence 和 dispatch 不得重复；恢复后从同一 frame 与相同 payload bits 继续。

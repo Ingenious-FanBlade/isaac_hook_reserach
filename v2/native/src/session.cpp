@@ -275,7 +275,7 @@ bool GroupSessionProtocolEngine::ComputeHandshakeHash(std::uint32_t activation_f
                                                       Hash256& output) const {
     if (!activation_frame || !session_bound_) return false;
     std::vector<std::uint8_t> bytes;
-    static constexpr char domain[] = "IsaacSyncV2/M5-fixed/handshake-v4";
+    static constexpr char domain[] = "IsaacSyncV2/M6/handshake-v5";
     bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
     AppendU16(bytes, kProtocolVersion);
     bytes.insert(bytes.end(), session_.begin(), session_.end());
@@ -388,7 +388,10 @@ bool GroupSessionProtocolEngine::Receive(const void* packet, std::size_t packet_
         const FrameBatchError batch_error = DecodeFrameBatch(decoded, batch);
         if (batch_error != FrameBatchError::None)
             return Fail(batch_error == FrameBatchError::Overflow
-                            ? ErrorCode::FrameWindow : ErrorCode::FrameBatchSize,
+                            ? ErrorCode::FrameWindow
+                            : batch_error == FrameBatchError::Payload
+                                ? ErrorCode::FramePayloadInvalid
+                                : ErrorCode::FrameBatchSize,
                         "FRAME_BATCH payload validation failed");
         const bool sender_committed =
             (decoded.header.flags & kPacketFlagSenderCommitted) != 0;
@@ -534,7 +537,7 @@ bool GroupSessionProtocolEngine::SetActivationRecordsReady(bool all_slots_ready)
 
 bool GroupSessionProtocolEngine::SendFrameBatchTo(
         std::uint16_t recipient_slot, std::uint32_t first_frame,
-        const CustomFrameOpV1* records, std::uint16_t count,
+        const CustomFrameOpV2* records, std::uint16_t count,
         bool sender_committed) {
     if ((state_ != RuntimeState::Warmup && state_ != RuntimeState::Active) ||
         recipient_slot >= config_.peer_count || recipient_slot == config_.local_slot)

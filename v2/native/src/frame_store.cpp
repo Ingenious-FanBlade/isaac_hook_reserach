@@ -5,14 +5,6 @@
 
 namespace isaac_sync::v2 {
 
-bool IsNoOp(const CustomFrameOpV1& operation) {
-    return operation.port == 0 && operation.opcode == 0 && operation.payload == 0;
-}
-
-bool IsCanonicalOperation(const CustomFrameOpV1& operation) {
-    return IsNoOp(operation) || operation.port != 0;
-}
-
 FrameStoreResult ComputeSendTarget(std::uint32_t online_frame, std::uint16_t lead_frames,
                                    std::uint32_t next_unsealed_frame, bool exhausted,
                                    std::uint32_t& target) {
@@ -32,12 +24,12 @@ void FrameStore::Reset(std::uint32_t first_frame, FrameSlotState insertion_state
     has_through_ = false;
 }
 
-FrameStoreResult FrameStore::Insert(std::uint32_t frame, const CustomFrameOpV1& operation,
+FrameStoreResult FrameStore::Insert(std::uint32_t frame, const CustomFrameOpV2& operation,
                                     std::uint32_t current_frame) {
     return InsertAs(frame, operation, current_frame, insertion_state_);
 }
 
-FrameStoreResult FrameStore::InsertAs(std::uint32_t frame, const CustomFrameOpV1& operation,
+FrameStoreResult FrameStore::InsertAs(std::uint32_t frame, const CustomFrameOpV2& operation,
                                       std::uint32_t current_frame, FrameSlotState state) {
     const FrameStoreResult validation = ValidateInsertAs(frame, operation, current_frame, state);
     if (validation != FrameStoreResult::Inserted) return validation;
@@ -51,7 +43,7 @@ FrameStoreResult FrameStore::InsertAs(std::uint32_t frame, const CustomFrameOpV1
 }
 
 FrameStoreResult FrameStore::ValidateInsertAs(std::uint32_t frame,
-                                              const CustomFrameOpV1& operation,
+                                              const CustomFrameOpV2& operation,
                                               std::uint32_t current_frame,
                                               FrameSlotState state) const {
     if (!IsCanonicalOperation(operation) || state == FrameSlotState::Empty ||
@@ -77,7 +69,7 @@ FrameStoreResult FrameStore::ValidateInsertAs(std::uint32_t frame,
 }
 
 FrameStoreResult FrameStore::InsertBatchAtomic(std::uint32_t first_frame,
-                                               const CustomFrameOpV1* operations,
+                                               const CustomFrameOpV2* operations,
                                                std::uint16_t count,
                                                std::uint32_t current_frame) {
     if (!operations || count == 0 || count > kMaxBatchRecords ||
@@ -123,11 +115,11 @@ bool FrameStore::Contains(std::uint32_t frame) const {
             slot.state == FrameSlotState::ReceivedRemote);
 }
 
-const CustomFrameOpV1* FrameStore::Find(std::uint32_t frame) const {
+const CustomFrameOpV2* FrameStore::Find(std::uint32_t frame) const {
     return Contains(frame) ? FindAny(frame) : nullptr;
 }
 
-const CustomFrameOpV1* FrameStore::FindAny(std::uint32_t frame) const {
+const CustomFrameOpV2* FrameStore::FindAny(std::uint32_t frame) const {
     const auto& slot = slots_[frame % slots_.size()];
     return slot.state != FrameSlotState::Empty && slot.absolute_frame == frame
         ? &slot.operation : nullptr;
@@ -192,7 +184,7 @@ void LocalFrameSealer::Reset(std::uint32_t first_frame) {
 }
 
 FrameStoreResult LocalFrameSealer::Queue(std::uint32_t frame,
-                                         const CustomFrameOpV1& operation,
+                                         const CustomFrameOpV2& operation,
                                          std::uint32_t current_frame) {
     if (!initialized_) return FrameStoreResult::StateViolation;
     if (exhausted_ || frame < next_frame_) return FrameStoreResult::FrameOccupied;

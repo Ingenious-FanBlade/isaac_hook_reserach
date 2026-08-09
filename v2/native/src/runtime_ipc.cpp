@@ -5,12 +5,12 @@
 namespace isaac_sync::v2::runtime {
 
 extern HANDLE g_mapping;
-extern SharedControlBlockV4* g_shared;
+extern SharedControlBlockV5* g_shared;
 extern volatile LONG g_unloading;
 
 void CopyText(char* destination, std::size_t capacity, const char* text);
 
-IpcEventV4* BeginEvent(IpcEventType type)
+IpcEventV5* BeginEvent(IpcEventType type)
 {
     if (!g_shared || InterlockedCompareExchange(&g_unloading, 0, 0) != 0)
         return nullptr;
@@ -36,7 +36,7 @@ IpcEventV4* BeginEvent(IpcEventType type)
     return &event;
 }
 
-void CommitEvent(IpcEventV4* event)
+void CommitEvent(IpcEventV5* event)
 {
     if (!event)
         return;
@@ -55,6 +55,7 @@ void PublishEvent(IpcEventType type, const char* text, std::uint64_t value0,
                   std::uint16_t port, std::uint16_t opcode, std::int32_t payload,
                   std::uint32_t recipient_slot)
 {
+    (void)payload;
     auto* event = BeginEvent(type);
     if (!event)
         return;
@@ -71,7 +72,6 @@ void PublishEvent(IpcEventType type, const char* text, std::uint64_t value0,
     event->recipient_slot = recipient_slot;
     event->port = port;
     event->opcode = opcode;
-    event->payload = payload;
     CopyText(event->message, sizeof(event->message), text);
     CommitEvent(event);
 }
@@ -123,10 +123,10 @@ bool OpenSharedControlBlock()
     g_mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
     if (!g_mapping)
         return false;
-    g_shared = static_cast<SharedControlBlockV4*>(MapViewOfFile(
-        g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedControlBlockV4)));
+    g_shared = static_cast<SharedControlBlockV5*>(MapViewOfFile(
+        g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedControlBlockV5)));
     if (!g_shared || g_shared->magic != kIpcMagic || g_shared->abi_version != kIpcAbiVersion ||
-        g_shared->struct_size != sizeof(SharedControlBlockV4) ||
+        g_shared->struct_size != sizeof(SharedControlBlockV5) ||
         g_shared->process_id != GetCurrentProcessId())
     {
         if (g_shared)
