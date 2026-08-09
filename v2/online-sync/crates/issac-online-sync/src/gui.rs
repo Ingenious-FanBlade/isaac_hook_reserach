@@ -3,12 +3,13 @@ use std::ffi::c_void;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, Div, SharedString, Stateful, SystemNotification,
-    SystemNotificationAction, SystemNotificationResponse, Task, Window, WindowBounds,
-    WindowOptions, div, prelude::*, px, rgb, size,
+    App, AppContext as _, Bounds, Context, Div, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
+    Rgba, SharedString, Stateful, SystemNotification, SystemNotificationAction,
+    SystemNotificationResponse, Task, Window, WindowBounds, WindowOptions, actions, div,
+    prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
-use issac_online_sync_core::{IpcLayout, ProcessKey};
+use issac_online_sync_core::{IpcEventRecord, IpcLayout, IpcSnapshot, PayloadKind, ProcessKey};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 
@@ -17,8 +18,23 @@ use crate::win32;
 
 const TITLE: &str = "IssacOnlineSync";
 const NOTIFICATION_PREFIX: &str = "issac-online-sync-injected-";
-const WINDOW_WIDTH: f32 = 820.0;
+const WINDOW_WIDTH: f32 = 960.0;
 const WINDOW_HEIGHT: f32 = 720.0;
+const SIDEBAR_WIDTH: f32 = 250.0;
+
+const BASALT: u32 = 0x0C1217;
+const PANEL: u32 = 0x151E25;
+const RAISED: u32 = 0x1C2932;
+const INK: u32 = 0xE7EFF2;
+const MUTED: u32 = 0x8BA0A9;
+const SIGNAL: u32 = 0xD69E4B;
+const DANGER: u32 = 0xE06C62;
+const SUCCESS: u32 = 0x69B58C;
+const DISPLAY_FONT: &str = "Bahnschrift SemiCondensed";
+const BODY_FONT: &str = "Segoe UI";
+const MONO_FONT: &str = "Cascadia Mono";
+
+actions!(dashboard, [FocusNext, FocusPrevious]);
 
 struct Dashboard {
     supervisor: Supervisor,
@@ -26,13 +42,21 @@ struct Dashboard {
     selected: Option<ProcessKey>,
     showing_exited: Option<ProcessKey>,
     last_known: HashMap<ProcessKey, TargetView>,
+    target_focus: HashMap<ProcessKey, FocusHandle>,
     status: SharedString,
+    root_focus: FocusHandle,
+    unload_focus: FocusHandle,
+    retry_focus: FocusHandle,
     _ticker: Task<()>,
 }
 
 impl Dashboard {
     fn new(supervisor: Supervisor, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let snapshot = supervisor.snapshot();
+        let root_focus = cx.focus_handle();
+        let unload_focus = cx.focus_handle().tab_index(100).tab_stop(true);
+        let retry_focus = cx.focus_handle().tab_index(101).tab_stop(true);
+        window.focus(&root_focus, cx);
         let ticker = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -52,7 +76,11 @@ impl Dashboard {
             selected: None,
             showing_exited: None,
             last_known: HashMap::new(),
+            target_focus: HashMap::new(),
             status: "自动扫描已启动".into(),
+            root_focus,
+            unload_focus,
+            retry_focus,
             _ticker: ticker,
         }
     }
@@ -62,7 +90,20 @@ impl Dashboard {
         self.snapshot = self.supervisor.snapshot();
         for target in &self.snapshot.targets {
             self.last_known.insert(target.key, target.clone());
+            if !self.target_focus.contains_key(&target.key) {
+                let index = self.target_focus.len() as isize + 1;
+                self.target_focus.insert(
+                    target.key,
+                    cx.focus_handle().tab_index(index).tab_stop(true),
+                );
+            }
         }
+        self.target_focus.retain(|key, _| {
+            self.snapshot
+                .targets
+                .iter()
+                .any(|target| target.key == *key)
+        });
         if self.showing_exited.is_none()
             && previous
                 .is_none_or(|key| !self.snapshot.targets.iter().any(|target| target.key == key))
@@ -90,6 +131,14 @@ impl Dashboard {
         }
         cx.notify();
     }
+
+    fn focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_next(cx);
+    }
+
+    fn focus_previous(&mut self, _: &FocusPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus_prev(cx);
+    }
 }
 
 impl Render for Dashboard {
@@ -100,153 +149,617 @@ impl Render for Dashboard {
                 .iter()
                 .find(|target| target.key == key)
                 .or_else(|| self.last_known.get(&key))
+                .cloned()
         });
-        let target_rows = self.snapshot.targets.iter().map(|target| {
-            let key = target.key;
-            let active = self.selected == Some(key);
-            div()
-                .id(format!("target-{}-{}", key.pid, key.creation_time_100ns))
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .cursor_pointer()
-                .bg(if active { rgb(0x334155) } else { rgb(0x1e293b) })
-                .hover(|style| style.bg(rgb(0x475569)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected = Some(key);
-                    this.showing_exited = None;
-                    cx.notify();
-                }))
-                .child(format!(
-                    "PID {} · {}\n{}",
-                    key.pid, target.state, target.detail
-                ))
+        let target_rows = self
+            .snapshot
+            .targets
+            .clone()
+            .into_iter()
+            .map(|target| {
+                let key = target.key;
+                let active = self.selected == Some(key);
+                let focus = self.target_focus.get(&key).cloned().unwrap_or_else(|| {
+                    let handle = cx.focus_handle().tab_stop(true);
+                    self.target_focus.insert(key, handle.clone());
+                    handle
+                });
+                div()
+                    .id(format!("target-{}-{}", key.pid, key.creation_time_100ns))
+                    .track_focus(&focus)
+                    .px_3()
+                    .py_3()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if active { rgb(SIGNAL) } else { rgb(RAISED) })
+                    .cursor_pointer()
+                    .bg(if active { rgb(RAISED) } else { rgb(PANEL) })
+                    .hover(|style| style.bg(rgb(RAISED)))
+                    .focus_visible(|style| style.border_2().border_color(rgb(SIGNAL)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = Some(key);
+                        this.showing_exited = None;
+                        cx.notify();
+                    }))
+                    .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                        if is_activation_key(&event.keystroke.key) {
+                            this.selected = Some(key);
+                            this.showing_exited = None;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(format!("ISAAC PID {}", key.pid)),
+                            )
+                            .child(status_dot(&target.state)),
+                    )
+                    .child(
+                        div()
+                            .mt_1()
+                            .text_xs()
+                            .font_family(MONO_FONT)
+                            .text_color(rgb(MUTED))
+                            .child(target.state.clone()),
+                    )
+                    .child(
+                        div()
+                            .mt_1()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .line_clamp(2)
+                            .child(target.detail.clone()),
+                    )
+            })
+            .collect::<Vec<_>>();
+        let content = selected.as_ref().map_or_else(render_empty_state, |target| {
+            render_target_content(self, target)
         });
-        let detail = selected.map_or_else(
-            || "等待 isaac-ng.exe 启动。".to_owned(),
-            |target| {
-                let snapshot = target
-                    .snapshot
-                    .as_ref()
-                    .map_or_else(|| "尚无 snapshot".into(), |value| format!("{value:#?}"));
-                let events = target
-                    .events
-                    .iter()
-                    .rev()
-                    .take(20)
-                    .map(|event| format!("#{} T{} {}", event.sequence, event.event_type, event.message))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                format!(
-                    "目标：isaac-ng.exe（PID {}）\n创建时间：{}\nNative DLL：{}\nJSONL：当前 session 持续记录\n\n完整 snapshot\n{}\n\n最近事件\n{}",
-                    target.key.pid,
-                    target.key.creation_time_100ns,
-                    target
-                        .loaded_dll_path
-                        .as_ref()
-                        .map_or("未加载", |_| "已加载"),
-                    snapshot,
-                    events
-                )
-            },
-        );
-        let selected_key = self.selected;
-        let supervisor_unload = self.supervisor.clone();
-        let supervisor_resume = self.supervisor.clone();
 
         div()
+            .id("dashboard")
+            .track_focus(&self.root_focus)
+            .on_action(cx.listener(Dashboard::focus_next))
+            .on_action(cx.listener(Dashboard::focus_previous))
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x0f172a))
-            .text_color(rgb(0xe2e8f0))
-            .p_3()
-            .gap_2()
-            .child(div().text_2xl().child(TITLE))
-            .child(div().text_sm().text_color(rgb(0x94a3b8)).child(format!(
-                "Native protocol v4 · IPC ABI {} · magic 0x{:08X} · IsaacSyncV2.Native.dll",
-                IpcLayout::ABI_VERSION,
-                IpcLayout::MAGIC
-            )))
+            .font_family(BODY_FONT)
+            .bg(rgb(BASALT))
+            .text_color(rgb(INK))
             .child(
                 div()
-                    .text_sm()
-                    .child("DLL：自动使用程序同目录的 IsaacSyncV2.Native.dll"),
+                    .h(px(72.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_5()
+                    .border_b_1()
+                    .border_color(rgb(RAISED))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_xl()
+                                    .child("IssacOnlineSync"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("自动注入 · bit-exact group sync monitor"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(SIGNAL))
+                            .font_family(MONO_FONT)
+                            .text_xs()
+                            .text_color(rgb(SIGNAL))
+                            .child(format!(
+                                "PROTO 5  /  ABI {}  /  ISM6  /  {:08x}",
+                                IpcLayout::ABI_VERSION,
+                                IpcLayout::MAGIC
+                            )),
+                    ),
             )
             .child(
                 div()
                     .flex()
-                    .gap_2()
                     .flex_1()
                     .min_h_0()
                     .child(
                         div()
                             .id("target-list")
-                            .w(px(240.))
+                            .w(px(SIDEBAR_WIDTH))
+                            .h_full()
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .p_3()
+                            .border_r_1()
+                            .border_color(rgb(RAISED))
+                            .bg(rgb(PANEL))
                             .overflow_y_scroll()
-                            .children(target_rows),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
                             .child(
                                 div()
-                                    .flex()
-                                    .gap_2()
-                                    .child(button("unload", "安全卸载").on_click(move |_, _, _| {
-                                        if let Some(key) = selected_key {
-                                            supervisor_unload.unload(key);
-                                        }
-                                    }))
-                                    .child(button("retry", "立即重试 / 恢复自动注入").on_click(
-                                        move |_, _, _| {
-                                            if let Some(key) = selected_key {
-                                                supervisor_resume.resume(key);
-                                            }
-                                        },
+                                    .mb_1()
+                                    .font_family(DISPLAY_FONT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child(format!(
+                                        "SYNC TARGETS · {}",
+                                        self.snapshot.targets.len()
                                     )),
                             )
-                            .child(
-                                div()
-                                    .id("target-detail")
-                                    .flex_1()
-                                    .overflow_y_scroll()
-                                    .p_3()
-                                    .rounded_md()
-                                    .bg(rgb(0x111827))
-                                    .text_sm()
-                                    .child(detail),
-                            ),
-                    ),
+                            .children(target_rows),
+                    )
+                    .child(div().flex_1().min_w_0().flex().flex_col().child(content)),
             )
-            .child(div().text_sm().child(self.status.clone()))
             .child(
                 div()
+                    .h(px(34.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_4()
+                    .border_t_1()
+                    .border_color(rgb(RAISED))
                     .text_xs()
-                    .text_color(rgb(0x94a3b8))
-                    .child(self.snapshot.scan_summary.clone()),
+                    .text_color(rgb(MUTED))
+                    .child(self.snapshot.scan_summary.clone())
+                    .child(self.status.clone()),
             )
     }
 }
 
-fn button(id: &'static str, label: &'static str) -> Stateful<Div> {
+fn render_empty_state() -> Div {
     div()
+        .flex_1()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(
+            div()
+                .w(px(520.))
+                .p_6()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(RAISED))
+                .bg(rgb(PANEL))
+                .child(
+                    div()
+                        .font_family(DISPLAY_FONT)
+                        .font_weight(FontWeight::BOLD)
+                        .text_xl()
+                        .child("等待 isaac-ng.exe"),
+                )
+                .child(
+                    div()
+                        .mt_2()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("启动游戏后自动注入 M6 Native DLL，并记录 typed JSONL。"),
+                ),
+        )
+}
+
+fn render_target_content(dashboard: &Dashboard, target: &TargetView) -> Div {
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_4()
+        .child(render_target_header(dashboard, target))
+        .child(render_dispatch_panel(target.snapshot.as_ref()))
+        .child(render_metrics(target.snapshot.as_ref()))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .gap_3()
+                .child(render_snapshot_panel(target.snapshot.as_ref()))
+                .child(render_events_panel(&target.events)),
+        )
+}
+
+fn render_target_header(dashboard: &Dashboard, target: &TargetView) -> Div {
+    let key = target.key;
+    let is_live = dashboard
+        .snapshot
+        .targets
+        .iter()
+        .any(|candidate| candidate.key == key);
+    let unload_enabled = is_live && target.loaded_dll_path.is_some();
+    let retry_enabled = is_live;
+    let unload_mouse = dashboard.supervisor.clone();
+    let unload_keyboard = dashboard.supervisor.clone();
+    let retry_mouse = dashboard.supervisor.clone();
+    let retry_keyboard = dashboard.supervisor.clone();
+    let unload = action_button("unload", "安全卸载", false, unload_enabled)
+        .track_focus(&dashboard.unload_focus)
+        .on_click(move |_, _, _| {
+            if unload_enabled {
+                unload_mouse.unload(key);
+            }
+        })
+        .on_key_down(move |event, _, cx| {
+            if unload_enabled && is_activation_key(&event.keystroke.key) {
+                unload_keyboard.unload(key);
+                cx.stop_propagation();
+            }
+        });
+    let retry = action_button("retry", "立即重试 / 恢复自动注入", true, retry_enabled)
+        .track_focus(&dashboard.retry_focus)
+        .on_click(move |_, _, _| {
+            if retry_enabled {
+                retry_mouse.resume(key);
+            }
+        })
+        .on_key_down(move |event, _, cx| {
+            if retry_enabled && is_activation_key(&event.keystroke.key) {
+                retry_keyboard.resume(key);
+                cx.stop_propagation();
+            }
+        });
+
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .child(
+            div()
+                .min_w_0()
+                .child(
+                    div()
+                        .font_family(DISPLAY_FONT)
+                        .font_weight(FontWeight::BOLD)
+                        .text_lg()
+                        .child(format!("isaac-ng.exe · PID {}", key.pid)),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .text_xs()
+                        .text_color(status_color(&target.state))
+                        .child(format!(
+                            "{} · Native DLL {}",
+                            target.state,
+                            if target.loaded_dll_path.is_some() {
+                                "已加载"
+                            } else {
+                                "未加载"
+                            }
+                        )),
+                ),
+        )
+        .child(div().flex().gap_2().child(unload).child(retry))
+}
+
+fn render_dispatch_panel(snapshot: Option<&IpcSnapshot>) -> Div {
+    let (payload, context) = snapshot.map_or_else(
+        || {
+            (
+                "等待首条 dispatch".to_owned(),
+                "FRAME —  ·  SLOT —  ·  PORT —  ·  OPCODE —".to_owned(),
+            )
+        },
+        |snapshot| {
+            let frame = if snapshot.last_dispatch_frame == u32::MAX {
+                "—".to_owned()
+            } else {
+                snapshot.last_dispatch_frame.to_string()
+            };
+            let slot = if snapshot.last_dispatch_slot == u32::MAX {
+                "—".to_owned()
+            } else {
+                snapshot.last_dispatch_slot.to_string()
+            };
+            (
+                snapshot.last_dispatch_payload.display_with_bits(),
+                format!(
+                    "FRAME {frame}  ·  SLOT {slot}  ·  PORT {:04x}  ·  OPCODE {:04x}",
+                    snapshot.last_dispatch_port, snapshot.last_dispatch_opcode
+                ),
+            )
+        },
+    );
+    div()
+        .h(px(88.))
+        .flex_shrink_0()
+        .flex()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(SIGNAL))
+        .bg(rgb(PANEL))
+        .child(div().w(px(4.)).h_full().bg(rgb(SIGNAL)))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_center()
+                .px_4()
+                .child(
+                    div()
+                        .font_family(DISPLAY_FONT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("LAST BIT-EXACT DISPATCH"),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .font_family(MONO_FONT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_lg()
+                        .text_color(rgb(SIGNAL))
+                        .child(payload),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .font_family(MONO_FONT)
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(context),
+                ),
+        )
+}
+
+fn render_metrics(snapshot: Option<&IpcSnapshot>) -> Div {
+    let metrics = snapshot.map_or_else(
+        || {
+            [
+                ("RUNTIME", "—".to_owned()),
+                ("ROSTER", "—".to_owned()),
+                ("ONLINE FRAME", "—".to_owned()),
+                ("PACKETS S/R", "—".to_owned()),
+            ]
+        },
+        |snapshot| {
+            [
+                ("RUNTIME", format!("{:?}", snapshot.runtime)),
+                (
+                    "ROSTER",
+                    format!("S{} / {} peers", snapshot.local_slot, snapshot.peer_count),
+                ),
+                ("ONLINE FRAME", snapshot.online_frame.to_string()),
+                (
+                    "PACKETS S/R",
+                    format!("{} / {}", snapshot.packets_sent, snapshot.packets_received),
+                ),
+            ]
+        },
+    );
+    div().h(px(66.)).flex_shrink_0().flex().gap_2().children(
+        metrics
+            .into_iter()
+            .map(|(label, value)| metric(label, value)),
+    )
+}
+
+fn metric(label: &'static str, value: String) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .p_3()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(RAISED))
+        .bg(rgb(PANEL))
+        .child(
+            div()
+                .font_family(DISPLAY_FONT)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .mt_1()
+                .font_family(MONO_FONT)
+                .text_sm()
+                .truncate()
+                .child(value),
+        )
+}
+
+fn render_snapshot_panel(snapshot: Option<&IpcSnapshot>) -> Div {
+    let text = snapshot.map_or_else(
+        || "尚无 snapshot。连接 M6 IPC 后显示完整字段。".to_owned(),
+        |snapshot| format!("{snapshot:#?}"),
+    );
+    panel("SNAPSHOT", "ABI 5 shared state").child(
+        div()
+            .id("snapshot-detail")
+            .flex_1()
+            .min_h_0()
+            .overflow_scroll()
+            .p_3()
+            .font_family(MONO_FONT)
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .whitespace_nowrap()
+            .child(text),
+    )
+}
+
+fn render_events_panel(events: &[IpcEventRecord]) -> Div {
+    let rows = events
+        .iter()
+        .rev()
+        .take(20)
+        .map(|event| {
+            div()
+                .py_2()
+                .border_b_1()
+                .border_color(rgb(RAISED))
+                .font_family(MONO_FONT)
+                .text_xs()
+                .child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child(format!("#{:06}  T{:02}", event.sequence, event.event_type)),
+                )
+                .child(div().mt_1().text_color(rgb(INK)).child(format_event(event)))
+        })
+        .collect::<Vec<_>>();
+    let empty = rows.is_empty();
+    panel("EVENT STREAM", "latest 20 · JSONL active").child(
+        div()
+            .id("recent-events")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px_3()
+            .when(empty, |body| {
+                body.child(
+                    div()
+                        .py_4()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("当前 session 尚无事件。"),
+                )
+            })
+            .children(rows),
+    )
+}
+
+fn panel(title: &'static str, subtitle: &'static str) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(RAISED))
+        .bg(rgb(PANEL))
+        .child(
+            div()
+                .h(px(38.))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px_3()
+                .border_b_1()
+                .border_color(rgb(RAISED))
+                .child(
+                    div()
+                        .font_family(DISPLAY_FONT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_xs()
+                        .child(title),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(subtitle)),
+        )
+}
+
+fn format_event(event: &IpcEventRecord) -> String {
+    if event.payload.kind() == PayloadKind::None {
+        format!("{} · {}", event.error.name(), event.message)
+    } else {
+        format!(
+            "F{} S{} P{:04x} O{:04x} · {} · {}",
+            event.operation_frame,
+            event.sender_slot,
+            event.port,
+            event.opcode,
+            event.payload.display_with_bits(),
+            event.message
+        )
+    }
+}
+
+fn action_button(
+    id: &'static str,
+    label: &'static str,
+    primary: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    let button = div()
         .id(id)
         .px_3()
         .py_2()
-        .rounded_md()
-        .bg(rgb(0x2563eb))
-        .hover(|style| style.bg(rgb(0x3b82f6)))
-        .active(|style| style.bg(rgb(0x1d4ed8)))
-        .cursor_pointer()
-        .child(label)
+        .rounded_sm()
+        .border_1()
+        .font_family(BODY_FONT)
+        .text_sm()
+        .focus_visible(|style| style.border_2().border_color(rgb(SIGNAL)))
+        .child(label);
+    if !enabled {
+        button
+            .border_color(rgb(RAISED))
+            .bg(rgb(PANEL))
+            .text_color(rgb(MUTED))
+    } else if primary {
+        button
+            .border_color(rgb(SIGNAL))
+            .bg(rgb(SIGNAL))
+            .text_color(rgb(BASALT))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(0xE4B365)))
+            .active(|style| style.bg(rgb(0xBD8535)))
+    } else {
+        button
+            .border_color(rgb(MUTED))
+            .bg(rgb(PANEL))
+            .text_color(rgb(INK))
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(RAISED)))
+    }
+}
+
+fn status_dot(state: &str) -> Div {
+    div()
+        .w(px(8.))
+        .h(px(8.))
+        .rounded_full()
+        .bg(status_color(state))
+}
+
+fn status_color(state: &str) -> Rgba {
+    match state {
+        "Attached" => rgb(SUCCESS),
+        "ManualRetry" => rgb(DANGER),
+        "RetryWaiting" | "Injecting" | "Discovered" | "Unloading" => rgb(SIGNAL),
+        _ => rgb(MUTED),
+    }
+}
+
+fn is_activation_key(key: &str) -> bool {
+    matches!(key, "enter" | "space")
 }
 
 pub fn run() -> i32 {
@@ -268,6 +781,10 @@ pub fn run() -> i32 {
     let shutdown = supervisor.clone();
     application().run(move |cx: &mut App| {
         cx.set_app_identity("dev.issac-online-sync.app", TITLE);
+        cx.bind_keys([
+            KeyBinding::new("tab", FocusNext, None),
+            KeyBinding::new("shift-tab", FocusPrevious, None),
+        ]);
         let bounds = Bounds::centered(None, size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), cx);
         let closing = supervisor.clone();
         let dashboard = supervisor.clone();
@@ -375,4 +892,54 @@ fn parse_notification_tag(tag: &str) -> Option<ProcessKey> {
         pid: pid.parse().ok()?,
         creation_time_100ns: creation.parse().ok()?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use issac_online_sync_core::{NativeErrorCode, TypedPayload};
+
+    fn event(payload: TypedPayload) -> IpcEventRecord {
+        IpcEventRecord {
+            sequence: 7,
+            qpc: 70,
+            event_type: 45,
+            state: 6,
+            error: NativeErrorCode::None,
+            online_frame: 400,
+            message_sequence: 0,
+            session_token: 9,
+            peer_token: 1,
+            value0: 0,
+            value1: 0,
+            crc32: 0,
+            kind: 0,
+            count: 1,
+            operation_frame: 400,
+            sender_slot: 1,
+            recipient_slot: u32::MAX,
+            port: 0x12ab,
+            opcode: 2,
+            payload,
+            message: "Lua handler dispatched".into(),
+        }
+    }
+
+    #[test]
+    fn typed_event_line_preserves_port_value_and_bits() {
+        let line = format_event(&event(TypedPayload::float64(1.5).unwrap()));
+        assert!(line.contains("P12ab"));
+        assert!(line.contains("float64 1.5 [3ff8000000000000]"));
+        let line = format_event(&event(TypedPayload::int32(-1)));
+        assert!(line.contains("int32 -1 [00000000ffffffff]"));
+    }
+
+    #[test]
+    fn keyboard_and_status_presentations_are_stable() {
+        assert!(is_activation_key("enter"));
+        assert!(is_activation_key("space"));
+        assert!(!is_activation_key("escape"));
+        assert_eq!(status_color("Attached"), rgb(SUCCESS));
+        assert_eq!(status_color("ManualRetry"), rgb(DANGER));
+    }
 }

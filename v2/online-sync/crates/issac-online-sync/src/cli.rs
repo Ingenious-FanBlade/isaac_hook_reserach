@@ -81,7 +81,7 @@ fn self_test() -> i32 {
     match run_self_test() {
         Ok(()) => {
             println!(
-                "PASS: IssacOnlineSync x64/IPC ABI 4/event ring/command/analyzer/i686 Helper selfTest。"
+                "PASS: IssacOnlineSync x64/protocol 5/IPC ABI 5/ISM6/typed event ring/analyzer/i686 Helper selfTest。"
             );
             0
         }
@@ -94,7 +94,15 @@ fn self_test() -> i32 {
 
 fn run_self_test() -> anyhow::Result<()> {
     anyhow::ensure!(std::mem::size_of::<usize>() == 8, "主程序不是 x64");
-    anyhow::ensure!(IpcLayout::ABI_VERSION == 4, "IPC ABI 不是 4");
+    anyhow::ensure!(IpcLayout::MAGIC == 0x364D_5349, "IPC magic 不是 ISM6");
+    anyhow::ensure!(IpcLayout::ABI_VERSION == 5, "IPC ABI 不是 5");
+    anyhow::ensure!(IpcLayout::SHARED_SIZE == 1_967_200, "IPC mapping size 错误");
+    anyhow::ensure!(IpcLayout::EVENT_OFFSET == 1_120, "IPC event offset 错误");
+    anyhow::ensure!(IpcLayout::EVENT_SIZE == 240, "IPC event size 错误");
+    anyhow::ensure!(
+        IpcLayout::EVENT_CAPACITY == 8_192,
+        "IPC event capacity 错误"
+    );
     let pid = std::process::id().wrapping_add(100_000);
     let mapping = IpcMapping::create(pid)?;
     let ack = thread::spawn(move || -> anyhow::Result<()> {

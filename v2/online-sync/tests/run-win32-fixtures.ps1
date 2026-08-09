@@ -8,8 +8,8 @@ $msbuild = (& $vswhere -latest -products * -requires Microsoft.Component.MSBuild
 if (-not $msbuild) { throw '找不到 MSBuild。' }
 
 $fixtureSource = Join-Path $PSScriptRoot 'win32-fixtures'
-$fixtureOutput = Join-Path $repository 'out\M5-fixed\obj\online-sync-win32-fixtures'
-$helper = Join-Path $repository "out\M5-fixed\$Configuration\IssacOnlineSync.Helper.x86.exe"
+$fixtureOutput = Join-Path $repository 'out\M6\obj\online-sync-win32-fixtures'
+$helper = Join-Path $repository "out\M6\$Configuration\IssacOnlineSync.Helper.x86.exe"
 if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) { throw "缺少 Helper：$helper" }
 
 & $msbuild (Join-Path $fixtureSource 'Host.vcxproj') /m /nr:false /p:Configuration=Release /p:Platform=Win32
@@ -31,6 +31,7 @@ Copy-Item -LiteralPath $builtHost -Destination $hostPath
 Copy-Item -LiteralPath $builtDll -Destination $dllPath
 
 $hosts = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+$legacyMapping = $null
 
 function Start-Helper([string]$Operation, [int]$TargetPid) {
     $start = [System.Diagnostics.ProcessStartInfo]::new()
@@ -75,19 +76,27 @@ function Start-Host {
 }
 
 function Open-And-Check-Mapping([int]$TargetPid) {
-    $name = "Local\IsaacSyncV2.M5Fixed.$TargetPid"
+    $name = "Local\IsaacSyncV2.M6.$TargetPid"
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     while ([DateTime]::UtcNow -lt $deadline) {
         try {
             $mapping = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting($name)
             $accessor = $mapping.CreateViewAccessor()
             try {
-                if ($accessor.ReadUInt32(0) -ne 0x464D5349 -or
-                    $accessor.ReadUInt32(4) -ne 4 -or
-                    $accessor.ReadUInt32(8) -ne 1901648 -or
+                if ($accessor.ReadUInt32(0) -ne 0x364D5349 -or
+                    $accessor.ReadUInt32(4) -ne 5 -or
+                    $accessor.ReadUInt32(8) -ne 1967200 -or
                     $accessor.ReadUInt32(12) -ne $TargetPid -or
                     $accessor.ReadInt32(16) -ne 2) {
                     throw 'fixture mapping header/state 不匹配。'
+                }
+                if ($accessor.ReadInt64(40) -ne 1 -or
+                    $accessor.ReadInt64(1120) -ne 1 -or
+                    $accessor.ReadUInt32(1120 + 16) -ne 45 -or
+                    $accessor.ReadUInt32(1120 + 96) -ne 2 -or
+                    $accessor.ReadUInt32(1120 + 100) -ne 0 -or
+                    $accessor.ReadUInt64(1120 + 104) -ne 0x3FF8000000000000) {
+                    throw 'fixture M6 typed event 不匹配。'
                 }
             } finally {
                 $accessor.Dispose()
@@ -102,7 +111,7 @@ function Open-And-Check-Mapping([int]$TargetPid) {
 
 function Assert-MappingMissing([int]$TargetPid) {
     try {
-        $mapping = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Local\IsaacSyncV2.M5Fixed.$TargetPid")
+        $mapping = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Local\IsaacSyncV2.M6.$TargetPid")
         $mapping.Dispose()
         throw "mapping 仍存在：$TargetPid"
     } catch [System.IO.FileNotFoundException] {
@@ -117,13 +126,35 @@ function Has-NativeModule([int]$TargetPid) {
 
 try {
     $singleHost = Start-Host
+    $legacyMapping = [System.IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew(
+        "Local\IsaacSyncV2.M5Fixed.$($singleHost.Id)", 1901648)
+    $legacyAccessor = $legacyMapping.CreateViewAccessor()
+    try {
+        $legacyAccessor.Write(0, [uint32]0x464D5349)
+        $legacyAccessor.Write(4, [uint32]4)
+        $legacyAccessor.Write(8, [uint32]1901648)
+        $legacyAccessor.Write(12, [uint32]$singleHost.Id)
+    } finally {
+        $legacyAccessor.Dispose()
+    }
     Complete-Helper (Start-Helper 'inject' $singleHost.Id) | Out-Null
     $mapping = Open-And-Check-Mapping $singleHost.Id
     $mapping.Dispose()
+    $legacyAccessor = $legacyMapping.CreateViewAccessor()
+    try {
+        if ($legacyAccessor.ReadUInt32(0) -ne 0x464D5349 -or
+            $legacyAccessor.ReadUInt32(4) -ne 4) {
+            throw 'M6 注入错误修改了 M5-fixed mapping。'
+        }
+    } finally {
+        $legacyAccessor.Dispose()
+    }
     if (-not (Has-NativeModule $singleHost.Id)) { throw '真实 LoadLibrary 后找不到模块。' }
     Complete-Helper (Start-Helper 'unload' $singleHost.Id) | Out-Null
     if (Has-NativeModule $singleHost.Id) { throw 'shutdown 成功后模块仍存在。' }
     Assert-MappingMissing $singleHost.Id
+    $legacyMapping.Dispose()
+    $legacyMapping = $null
 
     $first = Start-Host
     $second = Start-Host
@@ -139,8 +170,11 @@ try {
     $second.WaitForExit()
     Assert-MappingMissing $first.Id
     Assert-MappingMissing $second.Id
-    Write-Output 'PASS: Helper real LoadLibrary/mapping/shutdown/module disappearance/multi-host exit cleanup.'
+    Write-Output 'PASS: Helper M6 LoadLibrary/typed mapping/M5 isolation/shutdown/multi-host cleanup.'
 } finally {
+    if ($null -ne $legacyMapping) {
+        $legacyMapping.Dispose()
+    }
     foreach ($process in $hosts) {
         if (-not $process.HasExited) {
             Stop-Process -Id $process.Id
