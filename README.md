@@ -15,7 +15,7 @@
 - [custom-sync-v2-m5-fixed-design.md](docs/custom-sync-v2-m5-fixed-design.md)：M5-fixed 的玩家主体映射、protocol v4 与产品隔离设计；online-session 生命周期仍为独立研究项。
 - [custom-sync-v2-m5-fixed-prereq-validation.md](docs/custom-sync-v2-m5-fixed-prereq-validation.md)：独立 mapping/lifecycle probe 的 2/3/4 peer 实机门禁流程。
 - [issac-online-sync-design.md](docs/issac-online-sync-design.md)：将现有注入器重构为 Rust/GPUI 的 `IssacOnlineSync`，包含每秒多进程自动注入、x86 Helper、后台监控与 Windows 成功通知设计。
-- [isaac-sync-lua-api.md](docs/isaac-sync-lua-api.md)：面向 Mod 作者的当前 M5 Lua API 参考，以及 M6 派生 port 与浮点 payload 的迁移预览。
+- [isaac-sync-lua-api.md](docs/isaac-sync-lua-api.md)：面向 Mod 作者的 M6 Lua API 参考，覆盖派生 port、Int32/Float64 payload、玩家映射、迁移与组分析。
 - [custom-sync-runtime-analysis.md](docs/custom-sync-runtime-analysis.md)：当前运行实例的 RVA、Steam/EOS 后端证据、无断点注入探针、实际运行结果与动态验收条件。
 
 本 README 保留完整的历史分析记录和原始上下文；上述文档是按主题整理的入口，不以旧 VA 作为版本无关定位依据。
