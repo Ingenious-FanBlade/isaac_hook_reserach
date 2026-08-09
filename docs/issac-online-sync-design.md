@@ -3,7 +3,7 @@
 ## 1. 文档状态与目标
 
 本文定义现有 `v2/injector` 从 .NET 8 WinForms 重构为 Rust/GPUI 应用的完整实现边界。
-当前基线是 M5-fixed 注入器；本文只规定注入器侧的替换方案，不修改 Native DLL、联机
+当前基线是 M6 注入器；本文只规定注入器侧的实现方案，不修改 Native DLL、联机
 协议或 Lua API。
 
 新产品名称固定为用户指定的 `IssacOnlineSync`。这是有意采用的拼写，不得自动改为
@@ -17,12 +17,12 @@
 - 同时管理多个游戏进程，并持续排空每个进程的 IPC 事件环。
 - 注入成功且主窗口最小化或隐藏时，发送 Windows 系统通知。
 - 保留安全卸载、IPC 监控、JSONL、自测、延迟测试和 group/pair 日志分析。
-- 保持当前 Native DLL、IPC ABI 4 和 JSONL 数据契约不变。
+- 对齐 M6 Native DLL、IPC ABI 5 与 typed JSONL 数据契约。
 - 保持当前 MSBuild 解决方案的一条命令构建方式。
 
 以下内容不属于本次重构：
 
-- 不修改 `IsaacSyncV2.Native.dll`、protocol v4、Lua API 或 Native hook。
+- 不修改 `IsaacSyncV2.Native.dll`、protocol v5、Lua API 或 Native hook。
 - 不修改 `v1`，也不修改根目录下的 `isaac-sync-probe-injector`。
 - 不增加自动提权、服务进程、驱动或常驻后台服务。
 - 不把自动注入扩展到名称不是 `isaac-ng.exe` 的任意进程。
@@ -42,7 +42,7 @@
 | Rust 共享包 | `issac-online-sync-core` |
 
 `IsaacSyncV2.Injector.exe` 不再作为新构建产物或命令示例出现。界面仍可展示
-`protocol 4`、`IPC ABI 4` 和 `ISMF` 等技术兼容信息，但不得把 V2/M5-fixed 放进窗口
+`protocol 5`、`IPC ABI 5` 和 `ISM6` 等技术兼容信息，但不得把 V2/M6 放进窗口
 标题或产品名。
 
 ### 2.2 保留的内部兼容标识
@@ -53,12 +53,12 @@
 | --- | --- |
 | Native DLL | `IsaacSyncV2.Native.dll` |
 | shutdown 导出 | `IsaacSyncShutdown` |
-| mapping | `Local\\IsaacSyncV2.M5Fixed.<pid>` |
-| IPC magic | `ISMF` / `0x464D5349` |
-| IPC ABI | `4` |
-| 共享内存大小 | `1901648` |
-| 事件容量/偏移/大小 | `8192 / 1104 / 232` |
-| JSONL 前缀 | `isaac-sync-v2-m5-fixed-` |
+| mapping | `Local\\IsaacSyncV2.M6.<pid>` |
+| IPC magic | `ISM6` / `0x364D5349` |
+| IPC ABI | `5` |
+| 共享内存大小 | `1967200` |
+| 事件容量/偏移/大小 | `8192 / 1120 / 240` |
+| JSONL 前缀 | `isaac-sync-v2-m6-` |
 
 保留这些名称不表示继续使用旧产品名；它们用于让新主程序直接连接当前 Native DLL，
 避免同时迁移 Native ABI 和注入器造成不可控风险。
@@ -82,7 +82,7 @@ IssacOnlineSync.Helper.x86.exe (i686)
   └─ IsaacSyncShutdown 安全卸载
 
 issac-online-sync-core
-  ├─ IPC ABI 4 读取与命令写入
+  ├─ IPC ABI 5 与 typed payload 读取及命令写入
   ├─ 事件环与 JSONL
   ├─ analyzer 与 CLI 共享模型
   └─ 可测试的扫描调和/退避逻辑
@@ -323,10 +323,11 @@ IPC 读取不得把共享内存直接 transmute 为带 Rust padding 的结构体
 日志目录和文件名保持：
 
 ```text
-<app-dir>/logs/isaac-sync-v2-m5-fixed-<pid>-<timestamp>.jsonl
+<app-dir>/logs/isaac-sync-v2-m6-<pid>-<timestamp>.jsonl
 ```
 
-事件 JSON 字段、数值类型和 analyzer 语义与现有实现逐字段兼容。每次新连接创建新日志，
+每条事件固定输出 `payloadKind`、16 位小写 `payloadBits` 与匹配的 integer、有限
+round-trip float 或 `null`；kind/bits 是 analyzer 的权威 identity。每次新连接创建新日志，
 不追加到旧文件。界面显示日志文件名和覆盖事件数量，但公开产品标题仍只使用
 `IssacOnlineSync`。
 
@@ -417,7 +418,7 @@ IssacOnlineSync.exe --analyze-pair <logA> <logB>
 - `--test-delay`、group/pair analyzer 的参数范围、结果语义和退出码保持现状。
 - 无效参数或文件错误返回 2；验收不一致、命令被拒绝或运行失败返回 1；成功返回 0。
 - `--analyze-pair` 继续是两文件 group analyzer 的兼容别名。
-- CLI 输出不得把新程序称为 V2、M5-fixed 或 Injector；协议/ABI 诊断值可以按技术字段
+- CLI 输出不得把新程序称为 V2、M6 或 Injector；协议/ABI 诊断值可以按技术字段
   输出。
 - `--self-test` 在现有 IPC、event ring、test command 和 analyzer 测试之外，必须启动
   Helper 的 `selfTest` 请求并确认目标架构为 i686。
@@ -447,7 +448,7 @@ Release:
   cargo build --locked --release -p issac-online-sync-helper --target i686-pc-windows-msvc
 ```
 
-构建成功后复制并重命名到 `out/M5-fixed/<Configuration>/`。任一 target 构建或复制失败
+构建成功后复制并重命名到 `out/M6/<Configuration>/`。任一 target 构建或复制失败
 必须让 MSBuild 失败，不得留下看似完整的混合版本目录。
 
 ### 10.2 交付文件
@@ -474,10 +475,10 @@ Release:
 - 自动与手动重试类别不会互相转换。
 - 安全卸载成功后进入 `Suppressed`，多轮扫描不重注入，恢复后重新调和。
 - 进程退出会释放 session 和抑制状态。
-- IPC header、全部固定偏移、数组长度和字符串读取与 ABI 4 一致。
+- IPC header、全部固定偏移、typed payload、数组长度和字符串读取与 ABI 5 一致。
 - 8192 项 event ring 正常读取、回绕、覆盖和发布中记录保护。
 - test-delay command/ack、超时和 busy 行为。
-- JSONL 字段与现有 analyzer 输入兼容。
+- JSONL typed 字段、canonical bits 与 M6 analyzer 输入兼容。
 - group/pair analyzer 的通过、冲突、缺包、重复 dispatch 和文件错误。
 
 ### 11.2 Helper 测试

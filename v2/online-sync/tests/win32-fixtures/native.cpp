@@ -2,11 +2,13 @@
 #include <Windows.h>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace {
-constexpr std::uint32_t kMagic = 0x464D5349;
-constexpr std::uint32_t kAbi = 4;
-constexpr std::uint32_t kSharedSize = 1901648;
+constexpr std::uint32_t kMagic = 0x364D5349;
+constexpr std::uint32_t kAbi = 5;
+constexpr std::uint32_t kSharedSize = 1967200;
+constexpr std::uint32_t kEventOffset = 1120;
 HMODULE g_module = nullptr;
 HANDLE g_mapping = nullptr;
 void* g_view = nullptr;
@@ -24,7 +26,7 @@ void CloseMapping() {
 
 bool PublishMapping() {
     wchar_t name[96]{};
-    if (swprintf_s(name, L"Local\\IsaacSyncV2.M5Fixed.%lu", GetCurrentProcessId()) < 0) {
+    if (swprintf_s(name, L"Local\\IsaacSyncV2.M6.%lu", GetCurrentProcessId()) < 0) {
         return false;
     }
     g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kSharedSize, name);
@@ -43,7 +45,20 @@ bool PublishMapping() {
     *reinterpret_cast<std::uint32_t*>(bytes + 8) = kSharedSize;
     *reinterpret_cast<std::uint32_t*>(bytes + 12) = GetCurrentProcessId();
     *reinterpret_cast<std::int32_t*>(bytes + 16) = 2;
-    FlushViewOfFile(g_view, 32);
+    *reinterpret_cast<std::int64_t*>(bytes + 40) = 1;
+    auto* event = bytes + kEventOffset;
+    *reinterpret_cast<std::uint32_t*>(event + 16) = 45;
+    *reinterpret_cast<std::uint32_t*>(event + 20) = 2;
+    *reinterpret_cast<std::uint32_t*>(event + 80) = 400;
+    *reinterpret_cast<std::uint32_t*>(event + 84) = 1;
+    *reinterpret_cast<std::uint32_t*>(event + 88) = UINT32_MAX;
+    *reinterpret_cast<std::uint16_t*>(event + 92) = 0x12AB;
+    *reinterpret_cast<std::uint16_t*>(event + 94) = 2;
+    *reinterpret_cast<std::uint32_t*>(event + 96) = 2;
+    *reinterpret_cast<std::uint64_t*>(event + 104) = 0x3FF8000000000000ull;
+    strcpy_s(reinterpret_cast<char*>(event + 112), 128, "fixture float64 dispatch");
+    *reinterpret_cast<std::int64_t*>(event) = 1;
+    FlushViewOfFile(g_view, kSharedSize);
     return true;
 }
 } // namespace
