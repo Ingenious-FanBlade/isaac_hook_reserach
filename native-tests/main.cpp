@@ -25,7 +25,7 @@
 #include <string>
 #include <vector>
 
-using namespace isaac_sync::v2;
+using namespace isaac_sync;
 
 namespace {
 
@@ -119,8 +119,8 @@ struct Endpoint {
         CHECK(ComputeRosterHash(config.steam_ids.data(),
                                 config.player_slots_in_game_order.data(),
                                 count, config.roster_hash));
-        config.build_hash = HashText("m6-build");
-        config.manifest_hash = HashText("m6-manifest");
+        config.build_hash = HashText("release-build");
+        config.manifest_hash = HashText("release-manifest");
     }
 };
 
@@ -513,8 +513,8 @@ void TestHashesManifestRosterAndTokens() {
     CHECK(first_hash == second_hash);
 
     std::uint16_t port = 0;
-    CHECK(DerivePort("dev.isaacsync.v2.m6-typed-payload-smoke", port, error));
-    CHECK(port == 57458);
+    CHECK(DerivePort("dev.isaacsync.typed-payload-smoke", port, error));
+    CHECK(port == 43000);
     CHECK(DerivePort("dev.isaacsync.collision.59", port, error) && port == 54215);
     CHECK(DerivePort("dev.isaacsync.collision.63", port, error) && port == 54215);
     CHECK(DerivePort("a", port, error) && port == 24576);
@@ -544,8 +544,8 @@ void TestHashesManifestRosterAndTokens() {
     Hash256 roster_hash{};
     CHECK(ComputeRosterHash(ids.data(), identity_slots.data(), 3, roster_hash));
     static constexpr std::uint8_t expected_roster[32] = {
-        0x92,0x32,0x2F,0xAA,0xF4,0xFF,0x0D,0x27,0x3D,0x4F,0x9F,0xCA,0xFE,0x15,0x22,0x49,
-        0xED,0xD1,0x92,0xC8,0x71,0x16,0xD6,0x6A,0x93,0x1D,0x71,0xAD,0xF4,0xCE,0x94,0xF7,
+        0xF1,0x4F,0x3A,0x6C,0x4A,0x8E,0x1E,0xE8,0x48,0x4F,0x52,0x50,0x8D,0xAA,0xF9,0xF7,
+        0xC9,0x4D,0xE3,0x06,0x62,0xE4,0xEF,0xA5,0xE1,0x81,0xA2,0x9B,0x2A,0x2D,0x70,0xB0,
     };
     CHECK(std::memcmp(roster_hash.data(), expected_roster, sizeof(expected_roster)) == 0);
     const std::array<std::uint16_t, 3> reversed_slots{{1, 0, 2}};
@@ -1072,7 +1072,7 @@ void TestMeshTransportAndTombstone() {
 }
 
 void TestIpcV5Contract() {
-    static_assert(kIpcMagic == 0x364D5349u && kIpcAbiVersion == 5);
+    static_assert(kIpcMagic == 0x30315349u && kIpcAbiVersion == 5);
     static_assert(kIpcEventCapacity == 8192);
     static_assert(sizeof(IpcEventV5) == 240);
     static_assert(offsetof(IpcEventV5, operation_frame) == 80);
@@ -1090,10 +1090,11 @@ void TestIpcV5Contract() {
     static_assert(static_cast<LONG>(ErrorCode::ManifestDerivedPortCollision) == 315);
     static_assert(static_cast<LONG>(ErrorCode::FramePayloadInvalid) == 316);
     const IpcEventV5 event{};
-    CHECK(event.payload_kind == 0 && event.reserved_m6 == 0 && event.payload_bits == 0);
+    CHECK(event.payload_kind == 0 && event.reserved_typed_payload == 0 &&
+          event.payload_bits == 0);
     wchar_t mapping[64]{};
     BuildIpcMappingName(1234, mapping);
-    CHECK(std::wstring(mapping) == L"Local\\IsaacSyncV2.M6.1234");
+    CHECK(std::wstring(mapping) == L"Local\\IsaacSync.1.0.0.1234");
 }
 
 } // namespace
@@ -1113,7 +1114,7 @@ int main() {
     TestGroupMismatchEarlyRecordAndFanoutRetry();
     TestMeshTransportAndTombstone();
     TestIpcV5Contract();
-    std::cout << "Isaac Sync V2/M6 native tests passed\n"
+    std::cout << "Isaac Sync 1.0.0 native tests passed\n"
               << "  protocol=" << kProtocolVersion << ", maxPeers=" << kMaximumPeerCount << "\n"
               << "  SidecarHeaderV1=" << sizeof(SidecarHeaderV1) << " bytes\n"
               << "  CustomFrameOpV2=" << sizeof(CustomFrameOpV2) << " bytes\n"

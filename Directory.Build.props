@@ -1,6 +1,6 @@
 <Project>
-  <PropertyGroup Condition="'$(MSBuildProjectExtension)' == '.csproj'">
-    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)..\out\M5-fixed\obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
-    <MSBuildProjectExtensionsPath>$(BaseIntermediateOutputPath)</MSBuildProjectExtensionsPath>
+  <PropertyGroup>
+    <IsaacSyncVersion>$([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)VERSION').Trim())</IsaacSyncVersion>
+    <IsaacSyncOutputRoot>$(MSBuildThisFileDirectory)out\$(IsaacSyncVersion)\</IsaacSyncOutputRoot>
   </PropertyGroup>
 </Project>

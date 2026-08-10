@@ -2,7 +2,7 @@
 
 #include <array>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 
 struct SteamNetworking006Context {
     void* interface_pointer = nullptr;
@@ -20,4 +20,4 @@ bool ValidateSteamNetworking006(const SteamNetworking006Context& context);
 SteamContextCaptureResult CaptureSteamNetworking006(void* context,
                                                     SteamNetworking006Context& output);
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

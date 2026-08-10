@@ -8,7 +8,7 @@
 
 #include "ipc.hpp"
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 
 constexpr std::uint16_t kProtocolVersion = 5;
 constexpr std::uint8_t kCustomChannel = 0xFD;
@@ -212,4 +212,4 @@ bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids,
 bool ComputePeerToken(const SessionId& session, std::uint64_t steam_id,
                       std::uint64_t& output);
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

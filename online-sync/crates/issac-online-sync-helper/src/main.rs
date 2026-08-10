@@ -37,7 +37,7 @@ use windows::Win32::System::Threading::{
 use windows::core::{BOOL, PCSTR, PCWSTR, PWSTR, w};
 
 const TARGET_NAME: &str = "isaac-ng.exe";
-const DLL_NAME: &str = "IsaacSyncV2.Native.dll";
+const DLL_NAME: &str = "IsaacSync.Native.dll";
 const SHUTDOWN_EXPORT: &str = "IsaacSyncShutdown";
 
 fn main() {

@@ -7,7 +7,7 @@
 #include <array>
 #include <cstdint>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 
 inline constexpr std::uint32_t kFrameCallRva = 0x50B8E5;
 inline constexpr std::uint32_t kDispatchCallRva = 0x5110AB;
@@ -35,4 +35,4 @@ bool IsTargetImage();
 bool ValidateCriticalSites(const std::uint8_t* main_base);
 bool ComputeBuildFingerprint(Hash256& output);
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

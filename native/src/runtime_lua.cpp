@@ -2,7 +2,7 @@
 
 #include <Windows.h>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 
 bool LuaAdapter::Resolve()
 {
@@ -118,4 +118,4 @@ bool PushLuaNumericPayload(const LuaAdapter& adapter, void* state,
     return false;
 }
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

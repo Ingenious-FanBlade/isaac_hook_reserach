@@ -23,13 +23,14 @@ use crate::{NativeErrorCode, TypedPayload, TypedPayloadError};
 pub struct IpcLayout;
 
 impl IpcLayout {
-    pub const MAGIC: u32 = 0x364d_5349;
+    pub const MAGIC: u32 = 0x3031_5349;
     pub const ABI_VERSION: u32 = 5;
     pub const SHARED_SIZE: usize = 1_967_200;
     pub const EVENT_CAPACITY: i64 = 8_192;
     pub const EVENT_OFFSET: usize = 1_120;
     pub const EVENT_SIZE: usize = 240;
-    pub const MAPPING_PREFIX: &'static str = r"Local\IsaacSyncV2.M6.";
+    pub const MAPPING_PREFIX: &'static str =
+        concat!(r"Local\IsaacSync.", env!("CARGO_PKG_VERSION"), ".");
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -301,9 +302,9 @@ pub enum IpcError {
     HeaderMismatch,
     #[error("IPC 字段 {0} 使用未知枚举值 {1}。")]
     InvalidEnum(&'static str, i32),
-    #[error("IPC 使用未知 M6 Native 错误码 {0}。")]
+    #[error("IPC 使用未知 Native 错误码 {0}。")]
     InvalidErrorCode(i32),
-    #[error("IPC M6 reserved 字段 {0} 必须为零。")]
+    #[error("IPC typed payload reserved 字段 {0} 必须为零。")]
     NonZeroReserved(&'static str),
     #[error("IPC typed payload 无效：{0}")]
     TypedPayload(#[from] TypedPayloadError),
@@ -460,7 +461,7 @@ impl IpcMapping {
         let last_send_reject_error = NativeErrorCode::try_from(last_send_reject_value)
             .map_err(|_| IpcError::InvalidErrorCode(last_send_reject_value))?;
         if self.u32(1_108)? != 0 {
-            return Err(IpcError::NonZeroReserved("snapshot.reserved_m6"));
+            return Err(IpcError::NonZeroReserved("snapshot.reserved_typed_payload"));
         }
         let last_dispatch_payload = TypedPayload::decode(self.u32(1_104)?, self.u64(1_112)?)?;
         let snapshot = IpcSnapshot {
@@ -540,7 +541,8 @@ impl IpcMapping {
     pub fn into_session(self, log_directory: &Path) -> Result<IpcSession, IpcError> {
         std::fs::create_dir_all(log_directory)?;
         let name = format!(
-            "isaac-sync-v2-m6-{}-{}.jsonl",
+            "isaac-sync-{}-{}-{}.jsonl",
+            env!("CARGO_PKG_VERSION"),
             self.process_id,
             Local::now().format("%Y%m%d-%H%M%S-%3f")
         );
@@ -747,7 +749,7 @@ impl IpcSession {
             let error = NativeErrorCode::try_from(error_value)
                 .map_err(|_| IpcError::InvalidErrorCode(error_value as i32))?;
             if self.mapping.u32(offset + 100)? != 0 {
-                return Err(IpcError::NonZeroReserved("event.reserved_m6"));
+                return Err(IpcError::NonZeroReserved("event.reserved_typed_payload"));
             }
             let payload = TypedPayload::decode(
                 self.mapping.u32(offset + 96)?,
@@ -804,13 +806,13 @@ mod tests {
 
     #[test]
     fn abi_constants_and_empty_snapshot_match_native() {
-        assert_eq!(IpcLayout::MAGIC, 0x364d_5349);
+        assert_eq!(IpcLayout::MAGIC, 0x3031_5349);
         assert_eq!(IpcLayout::ABI_VERSION, 5);
         assert_eq!(IpcLayout::SHARED_SIZE, 1_967_200);
         assert_eq!(IpcLayout::EVENT_OFFSET, 1_120);
         assert_eq!(IpcLayout::EVENT_SIZE, 240);
         assert_eq!(IpcLayout::EVENT_CAPACITY, 8_192);
-        assert_eq!(IpcLayout::MAPPING_PREFIX, r"Local\IsaacSyncV2.M6.");
+        assert_eq!(IpcLayout::MAPPING_PREFIX, r"Local\IsaacSync.1.0.0.");
         let pid = std::process::id().wrapping_add(50_000);
         let mapping = IpcMapping::create(pid).unwrap();
         let snapshot = mapping.read_snapshot().unwrap();
@@ -1111,7 +1113,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_event_serializes_the_m6_json_contract() {
+    fn typed_event_serializes_the_release_json_contract() {
         let pid = std::process::id().wrapping_add(50_004);
         let mapping = IpcMapping::create(pid).unwrap();
         let offset = IpcLayout::EVENT_OFFSET;
@@ -1168,7 +1170,7 @@ mod tests {
     }
 
     #[test]
-    fn nonzero_m6_reserved_fields_are_rejected() {
+    fn nonzero_typed_payload_reserved_fields_are_rejected() {
         let snapshot_pid = std::process::id().wrapping_add(50_005);
         let snapshot_mapping = IpcMapping::create(snapshot_pid).unwrap();
         snapshot_mapping
@@ -1177,7 +1179,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             snapshot_mapping.read_snapshot(),
-            Err(IpcError::NonZeroReserved("snapshot.reserved_m6"))
+            Err(IpcError::NonZeroReserved("snapshot.reserved_typed_payload"))
         ));
 
         let event_pid = std::process::id().wrapping_add(50_006);
@@ -1195,7 +1197,7 @@ mod tests {
         let mut session = event_mapping.into_session(temp.path()).unwrap();
         assert!(matches!(
             session.drain_events(),
-            Err(IpcError::NonZeroReserved("event.reserved_m6"))
+            Err(IpcError::NonZeroReserved("event.reserved_typed_payload"))
         ));
     }
 }

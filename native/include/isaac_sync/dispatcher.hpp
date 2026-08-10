@@ -5,7 +5,7 @@
 #include <array>
 #include <cstdint>
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 
 enum class HandlerInvokeResult {
     Success,
@@ -44,4 +44,4 @@ DispatchExecutionResult ExecuteDeterministicDispatch(
     IHandlerInvoker& invoker, IOriginalDispatch& original,
     void* self, std::uint32_t argument);
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

@@ -16,7 +16,7 @@ use issac_online_sync_core::{
 
 use crate::{helper_client, win32};
 
-const DLL_NAME: &str = "IsaacSyncV2.Native.dll";
+const DLL_NAME: &str = "IsaacSync.Native.dll";
 
 #[derive(Clone, Debug)]
 pub struct TargetView {

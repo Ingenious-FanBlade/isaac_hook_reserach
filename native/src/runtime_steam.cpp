@@ -4,7 +4,7 @@
 
 #include <cwchar>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 namespace {
 
 bool IsExecutableAddress(void* address)
@@ -89,4 +89,4 @@ SteamContextCaptureResult CaptureSteamNetworking006(void* context,
     }
 }
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

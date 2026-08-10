@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 
 FrameStoreResult ComputeSendTarget(std::uint32_t online_frame, std::uint16_t lead_frames,
                                    std::uint32_t next_unsealed_frame, bool exhausted,
@@ -329,4 +329,4 @@ std::uint64_t ReadyStallTracker::CurrentDuration(std::uint64_t now_ms) const {
     return active_ ? now_ms - started_ms_ : 0;
 }
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

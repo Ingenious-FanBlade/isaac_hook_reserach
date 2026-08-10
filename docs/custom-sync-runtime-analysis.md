@@ -179,9 +179,9 @@ SteamID64 在当前会话内的稳定关联已确认；“断线重连后仍恢�
 
 ## 精确分发候选
 
-### 2026-08-06 M5-fixed 双日志失败复盘
+### 2026-08-06 双日志失败复盘
 
-M5-fixed 的一次双端失败并不是 `RVA 0x5110AB` 漏装或 deterministic dispatcher
+一次双端失败并不是 `RVA 0x5110AB` 漏装或 deterministic dispatcher
 主动拒绝。真正的首个错误发生在 participant 日志 sequence `1718`：进入 frame `380`
 后原版输入仍未 ready，online frame 保持 `380`，因此控制流没有到达 dispatch candidate；
 frame wrapper 却报告 `DispatchStateViolation (307)`，错误文本为
@@ -189,7 +189,7 @@ frame wrapper 却报告 `DispatchStateViolation (307)`，错误文本为
 sequence `1721` 以 `FrameStateViolation (126)` 进入 FAILED_FATAL。
 
 根因是目标 `RVA 0x510980` 按 x86 C++ ABI 只在 `AL` 返回 `bool`，`EAX[31:8]` 不属于
-返回值且允许保留任意旧数据。早期 M5-fixed Native 与研究 probe 都把函数声明成
+返回值且允许保留任意旧数据。早期 Native 与研究 probe 都把函数声明成
 `uint32_t (__thiscall*)(void*)`；当正常 stall 返回 `AL=0` 而高 24 位非零时，wrapper 会把
 整个 `EAX` 误判为成功，再把“没有 candidate”错误升级为 fatal。修复后的 frame 函数指针
 与 hook 都使用 `bool`，JSONL/probe 的 `result` 字段仍保持原布局，但只显式写入 `0` 或 `1`。

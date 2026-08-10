@@ -24,15 +24,15 @@
 
 #pragma comment(lib, "bcrypt.lib")
 
-using namespace isaac_sync::v2;
+using namespace isaac_sync;
 
-namespace isaac_sync::v2::runtime
+namespace isaac_sync::runtime
 {
 
     constexpr std::uint64_t kLuaCleanupTimeoutMs = 5000;
     constexpr std::uint32_t kSmokeVersion = 1;
-    constexpr std::uint16_t kSmokePort = 57458;
-    constexpr char kSmokeSyncId[] = "dev.isaacsync.v2.m6-typed-payload-smoke";
+    constexpr std::uint16_t kSmokePort = 43000;
+    constexpr char kSmokeSyncId[] = "dev.isaacsync.typed-payload-smoke";
 
 
     using DispatchFn = std::uint32_t(__thiscall *)(void *, std::uint32_t);
@@ -198,7 +198,7 @@ namespace isaac_sync::v2::runtime
 
     void FormatAnonymousPlayerMapping(const GroupRoster &roster, char (&buffer)[128])
     {
-        CopyText(buffer, sizeof(buffer), "M6 roster");
+        CopyText(buffer, sizeof(buffer), "1.0.0 roster");
         for (std::uint16_t slot = 0; slot < roster.peer_count; ++slot)
         {
             const std::size_t used = std::strlen(buffer);
@@ -378,7 +378,7 @@ namespace isaac_sync::v2::runtime
                                     : static_cast<std::uint32_t>(BackendKind::Unknown);
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::BackendMismatch,
                              "DORMANT：当前网络后端不受支持",
-                             "V2/M6 仅支持 backend 2 / SteamNetworking006");
+                             "Isaac Sync 1.0.0 仅支持 backend 2 / SteamNetworking006");
             return false;
         }
         g_shared->backend = static_cast<std::uint32_t>(BackendKind::Steam);
@@ -438,7 +438,7 @@ namespace isaac_sync::v2::runtime
                                         : ErrorCode::RosterShape;
             SetCompatibility(CompatibilityState::Unsupported, error,
                              "DORMANT：不支持当前玩家布局",
-                             "V2/M6 要求 2–4 个不同 SteamID64、本地身份唯一且玩家映射有效");
+                             "Isaac Sync 1.0.0 要求 2–4 个不同 SteamID64、本地身份唯一且玩家映射有效");
             return false;
         }
         const RosterStabilityResult stability =
@@ -1094,7 +1094,7 @@ namespace isaac_sync::v2::runtime
                                                 ? "HELLO：coordinator 已发送正式 HELLO"
                                                 : "DISCOVERING：等待 coordinator HELLO");
         PublishSessionFlags();
-        PublishEvent(IpcEventType::SyncHandshake, "正式 V2/M6 group session 已启动",
+        PublishEvent(IpcEventType::SyncHandshake, "正式 1.0.0 group session 已启动",
                      g_local_slot, frame, 0, SessionToken(g_session->Session()));
         return true;
     }
@@ -1333,7 +1333,7 @@ namespace isaac_sync::v2::runtime
                                             next_receive);
             g_retired_roster = g_roster;
             PublishEvent(IpcEventType::GroupSessionEnded,
-                         "M6 group session retired", g_roster.peer_count,
+                         "1.0.0 group session retired", g_roster.peer_count,
                          g_roster.frozen_slot_mask, 0,
                          SessionToken(g_session->Session()));
         }
@@ -1415,7 +1415,7 @@ namespace isaac_sync::v2::runtime
             g_shared->last_dispatch_opcode = 0;
             g_shared->last_dispatch_payload = 0;
             g_shared->last_dispatch_payload_kind = 0;
-            g_shared->reserved_m6 = 0;
+            g_shared->reserved_typed_payload = 0;
             InterlockedExchange64(
                 reinterpret_cast<volatile LONG64 *>(&g_shared->last_dispatch_payload_bits), 0);
         }
@@ -1600,7 +1600,7 @@ namespace isaac_sync::v2::runtime
         g_lua_state = state;
         if (g_shared)
             InterlockedOr(&g_shared->flags, IpcFlagLuaBound);
-        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync V2/M6 七项 API 已绑定");
+        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync 1.0.0 七项 API 已绑定");
         return true;
     }
 
@@ -2288,7 +2288,7 @@ namespace isaac_sync::v2::runtime
                                              static_cast<std::uint16_t>(remote_retired));
                             }
                             SetRuntimeState(RuntimeState::Active,
-                                             "ACTIVE：M6 typed all-slot ready gate 与确定性分发已启用");
+                                             "ACTIVE：1.0.0 typed all-slot ready gate 与确定性分发已启用");
                             PublishSessionFlags();
                         }
                         // The ready gate is required for every ACTIVE frame, not only
@@ -2439,7 +2439,7 @@ namespace isaac_sync::v2::runtime
         {
             FreeLibraryAndExitThread(g_module, static_cast<DWORD>(ErrorCode::MappingMissing));
         }
-        SetRuntimeState(RuntimeState::Initializing, "正在验证 Isaac Sync V2/M6 运行环境");
+        SetRuntimeState(RuntimeState::Initializing, "正在验证 Isaac Sync 1.0.0 运行环境");
         InterlockedExchange(&g_shared->compatibility_state,
                             static_cast<LONG>(CompatibilityState::Checking));
         InterlockedExchange(&g_shared->online_frame, static_cast<LONG>(UINT32_MAX));
@@ -2455,7 +2455,7 @@ namespace isaac_sync::v2::runtime
         InterlockedExchange(&g_shared->last_dispatch_frame, static_cast<LONG>(UINT32_MAX));
         InterlockedExchange(&g_shared->last_dispatch_slot, static_cast<LONG>(UINT32_MAX));
         g_shared->last_dispatch_payload_kind = 0;
-        g_shared->reserved_m6 = 0;
+        g_shared->reserved_typed_payload = 0;
         InterlockedExchange64(
             reinterpret_cast<volatile LONG64 *>(&g_shared->last_dispatch_payload_bits), 0);
         g_shared->peer_count = 0;
@@ -2528,13 +2528,13 @@ namespace isaac_sync::v2::runtime
         SetCompatibility(CompatibilityState::WaitingForSteam, ErrorCode::None,
                          "DORMANT：等待 Steam 联机环境与 Lua Register/Start");
         SetRuntimeState(RuntimeState::Dormant,
-                        "DORMANT：V2/M6 已加载，未启动 sidecar");
+                        "DORMANT：Isaac Sync 1.0.0 已加载，未启动 sidecar");
         return 0;
     }
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime
 
-using namespace isaac_sync::v2::runtime;
+using namespace isaac_sync::runtime;
 
 extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
 {
@@ -2619,11 +2619,11 @@ extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
     InterlockedExchange(&g_unloading, 0);
     PublishEvent(IpcEventType::HookRestored,
                  "frame/dispatch call、Lua pcall IAT 与 Steam context IAT 已恢复");
-    PublishEvent(IpcEventType::SyncSummary, "V2/M6 group session summary",
+    PublishEvent(IpcEventType::SyncSummary, "1.0.0 group session summary",
                  static_cast<std::uint64_t>(g_shared->records_sent),
                  static_cast<std::uint64_t>(g_shared->records_received));
-    PublishEvent(IpcEventType::Shutdown, "Isaac Sync V2/M6 已安全卸载");
-    SetRuntimeState(RuntimeState::Unloaded, "Isaac Sync V2/M6 已卸载");
+    PublishEvent(IpcEventType::Shutdown, "Isaac Sync 1.0.0 已安全卸载");
+    SetRuntimeState(RuntimeState::Unloaded, "Isaac Sync 1.0.0 已卸载");
     InterlockedExchange(&g_unloading, 1);
     g_session.reset();
     g_runtime_callbacks.reset();

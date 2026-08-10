@@ -222,7 +222,7 @@ impl TryFrom<u32> for NativeErrorCode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
-#[error("未知 M6 Native 错误码 {0}")]
+#[error("未知 Native 错误码 {0}")]
 pub struct UnknownNativeErrorCode(pub i32);
 
 #[cfg(test)]
@@ -230,7 +230,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn m6_tail_codes_and_unknown_values_are_stable() {
+    fn typed_payload_tail_codes_and_unknown_values_are_stable() {
         assert_eq!(
             NativeErrorCode::try_from(315).unwrap(),
             NativeErrorCode::ManifestDerivedPortCollision

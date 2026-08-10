@@ -1,6 +1,6 @@
 <metadata>
-  <name>Isaac Sync V2 M6 Typed Payload Smoke</name>
-  <directory>isaac-sync-v2-m6-typed-payload-smoke</directory>
-  <id>isaac-sync-v2-m6-typed-payload-smoke</id>
+  <name>Isaac Sync 1.0.0 Typed Payload Smoke</name>
+  <directory>isaac-sync-typed-payload-smoke</directory>
+  <id>isaac-sync-typed-payload-smoke</id>
   <description>Exercises protocol v5 derived ports, typed payloads, player mapping, and deterministic 2-4 peer dispatch.</description>
 </metadata>

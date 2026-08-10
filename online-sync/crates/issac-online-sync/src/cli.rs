@@ -81,7 +81,8 @@ fn self_test() -> i32 {
     match run_self_test() {
         Ok(()) => {
             println!(
-                "PASS: IssacOnlineSync x64/protocol 5/IPC ABI 5/ISM6/typed event ring/analyzer/i686 Helper selfTest。"
+                "PASS: IssacOnlineSync {}/x64/protocol 5/IPC ABI 5/IS10/typed event ring/analyzer/i686 Helper selfTest。",
+                env!("CARGO_PKG_VERSION")
             );
             0
         }
@@ -94,7 +95,7 @@ fn self_test() -> i32 {
 
 fn run_self_test() -> anyhow::Result<()> {
     anyhow::ensure!(std::mem::size_of::<usize>() == 8, "主程序不是 x64");
-    anyhow::ensure!(IpcLayout::MAGIC == 0x364D_5349, "IPC magic 不是 ISM6");
+    anyhow::ensure!(IpcLayout::MAGIC == 0x3031_5349, "IPC magic 不是 IS10");
     anyhow::ensure!(IpcLayout::ABI_VERSION == 5, "IPC ABI 不是 5");
     anyhow::ensure!(IpcLayout::SHARED_SIZE == 1_967_200, "IPC mapping size 错误");
     anyhow::ensure!(IpcLayout::EVENT_OFFSET == 1_120, "IPC event offset 错误");

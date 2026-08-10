@@ -6,19 +6,11 @@
 
 为便于查阅，当前结论按主题拆分为以下文档：
 
-- [online-input-delay.md](docs/online-input-delay.md)：`onlineInputDelay`、输入帧队列与 lockstep 推进链。
-- [custom-sync-design.md](docs/custom-sync-design.md)：自定义同步操作的设计边界、数据模型与 Lua API 草案。
-- [custom-sync-v1-design.md](docs/custom-sync-v1-design.md)：Steam 两 peer 首版的实现规格、正式线协议、ready gate、Lua API、失败策略与验收计划。
-- [custom-sync-v2-design.md](docs/custom-sync-v2-design.md)：在 V1 基线上启用真实握手、no-op frame store、activation barrier 与 custom ready gate 的 M3 增量规格。
-- [custom-sync-v2-m4-design.md](docs/custom-sync-v2-m4-design.md)：在已验证 M3 基线上启用 protocol v2、整数 `Send`、pending frame record 与确定性 Lua handler 分发的 M4 规格。
-- [custom-sync-v2-m5-design.md](docs/custom-sync-v2-m5-design.md)：将 V2 扩展到 protocol v3、2–4 peer full-mesh、群组 activation barrier、IPC ABI 4 与 group analyzer 的 M5 规格。
-- [custom-sync-v2-m5-fixed-design.md](docs/custom-sync-v2-m5-fixed-design.md)：M5-fixed 的玩家主体映射、protocol v4 与产品隔离设计；online-session 生命周期仍为独立研究项。
-- [custom-sync-v2-m5-fixed-prereq-validation.md](docs/custom-sync-v2-m5-fixed-prereq-validation.md)：独立 mapping/lifecycle probe 的 2/3/4 peer 实机门禁流程。
-- [custom-sync-v2-m6-design.md](docs/custom-sync-v2-m6-design.md)：M6 protocol v5、typed numeric payload、派生 port、IPC ABI 5 与 M5-fixed 玩家映射继承设计。
-- [custom-sync-v2-m6-injector-adaptation.md](docs/custom-sync-v2-m6-injector-adaptation.md)：`codex/dll` 向 `codex/injector` 交付的 Rust/GPUI、JSONL、analyzer、fixture 和 M6 构建适配契约。
-- [issac-online-sync-design.md](docs/issac-online-sync-design.md)：将现有注入器重构为 Rust/GPUI 的 `IssacOnlineSync`，包含每秒多进程自动注入、x86 Helper、后台监控与 Windows 成功通知设计。
-- [isaac-sync-lua-api.md](docs/isaac-sync-lua-api.md)：面向 Mod 作者的 M6 Lua API 参考，覆盖派生 port、Int32/Float64 payload、玩家映射、迁移与组分析。
-- [custom-sync-runtime-analysis.md](docs/custom-sync-runtime-analysis.md)：当前运行实例的 RVA、Steam/EOS 后端证据、无断点注入探针、实际运行结果与动态验收条件。
+- [online-input-delay.md](online-input-delay.md)：`onlineInputDelay`、输入帧队列与 lockstep 推进链。
+- [custom-sync-design.md](custom-sync-design.md)：Isaac Sync 1.0.0 的正式协议、数据模型、IPC 与验收契约。
+- [issac-online-sync-design.md](issac-online-sync-design.md)：Rust/GPUI 自动注入器、x86 Helper、后台监控与 Windows 通知设计。
+- [isaac-sync-lua-api.md](isaac-sync-lua-api.md)：面向 Mod 作者的正式 Lua API 参考。
+- [custom-sync-runtime-analysis.md](custom-sync-runtime-analysis.md)：当前运行实例的 RVA、Steam/EOS 后端证据和动态验收条件。
 
 本 README 保留完整的历史分析记录和原始上下文；上述文档是按主题整理的入口，不以旧 VA 作为版本无关定位依据。
 
@@ -1103,7 +1095,7 @@ handler 约束：
 3. 所有设备处理完成后在 `0x00BB0F99` 退出设备循环、修剪历史队列，并在 `0x00BB10AB` 调用后续管理逻辑。
 4. `0x00BB10E8` 才执行 `inc [syncManager+0x0C]`，即 `online frame++`。
 
-因此，自定义 sidecar 记录的静态候选消费窗口是“设备循环结束后的 `0x00BB0F99` 之后、`0x00BB10E8` 之前”。这段是旧会话的静态结论；后续无断点样本已把位置收窄到 `RVA 0x5110AB` 原调用之前，并以 601 次 `MC_POST_UPDATE` marker 确认 candidate 更早且位于同一主线程。当前证据见 [custom-sync-runtime-analysis.md](docs/custom-sync-runtime-analysis.md)。对局开始、重连、退出时设备数组和两个 map 的创建/销毁仍需动态验证。
+因此，自定义 sidecar 记录的静态候选消费窗口是“设备循环结束后的 `0x00BB0F99` 之后、`0x00BB10E8` 之前”。这段是旧会话的静态结论；后续无断点样本已把位置收窄到 `RVA 0x5110AB` 原调用之前，并以 601 次 `MC_POST_UPDATE` marker 确认 candidate 更早且位于同一主线程。当前证据见 [custom-sync-runtime-analysis.md](custom-sync-runtime-analysis.md)。对局开始、重连、退出时设备数组和两个 map 的创建/销毁仍需动态验证。
 
 #### Lua 注册与 Mod 身份
 

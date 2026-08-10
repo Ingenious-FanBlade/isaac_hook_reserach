@@ -1,6 +1,6 @@
 #include "isaac_sync/dispatcher.hpp"
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 
 DispatchExecutionResult ExecuteDeterministicDispatch(
     std::uint32_t frame,
@@ -33,4 +33,4 @@ DispatchExecutionResult ExecuteDeterministicDispatch(
     return result;
 }
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

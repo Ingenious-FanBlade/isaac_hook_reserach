@@ -5,7 +5,7 @@
 #include <array>
 #include <cstdint>
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 
 constexpr std::size_t kFrameStoreCapacity = 2048;
 constexpr std::uint64_t kReadyStallTimeoutMs = 5000;
@@ -153,4 +153,4 @@ FrameStoreResult ComputeSendTarget(std::uint32_t online_frame, std::uint16_t lea
                                    std::uint32_t next_unsealed_frame, bool exhausted,
                                    std::uint32_t& target);
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

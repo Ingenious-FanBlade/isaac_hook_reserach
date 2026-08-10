@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 
 using LuaPcallkFn = int(__cdecl *)(void*, int, int, int, std::intptr_t, void*);
 using LuaCFunction = int(__cdecl *)(void*);
@@ -124,4 +124,4 @@ LuaNumericResult ReadLuaNumericPayload(const LuaAdapter& adapter, void* state, i
 bool PushLuaNumericPayload(const LuaAdapter& adapter, void* state,
                            const CustomFrameOpV2& operation);
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

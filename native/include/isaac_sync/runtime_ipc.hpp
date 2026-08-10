@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 
 IpcEventV5* BeginEvent(IpcEventType type);
 void CommitEvent(IpcEventV5* event);
@@ -26,4 +26,4 @@ void SetCompatibility(CompatibilityState state, ErrorCode error, const char* sta
 bool OpenSharedControlBlock();
 void CloseSharedControlBlock();
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

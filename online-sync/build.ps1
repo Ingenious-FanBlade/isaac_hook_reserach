@@ -6,31 +6,40 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $workspace = [System.IO.Path]::GetFullPath($PSScriptRoot)
-$repository = [System.IO.Path]::GetFullPath((Join-Path $workspace '..\..'))
-$output = [System.IO.Path]::GetFullPath((Join-Path $repository "out\M6\$Configuration"))
-$objectRoot = [System.IO.Path]::GetFullPath((Join-Path $repository 'out\M6\obj'))
+$repository = [System.IO.Path]::GetFullPath((Join-Path $workspace '..'))
+$versionFile = [System.IO.Path]::GetFullPath((Join-Path $repository 'VERSION'))
+if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
+    throw "缺少版本文件：$versionFile"
+}
+$productVersion = [System.IO.File]::ReadAllText($versionFile).Trim()
+if ($productVersion -notmatch '^\d+\.\d+\.\d+$') {
+    throw "VERSION 不是语义化版本：$productVersion"
+}
+$outputRoot = [System.IO.Path]::GetFullPath((Join-Path $repository "out\$productVersion"))
+$output = [System.IO.Path]::GetFullPath((Join-Path $outputRoot $Configuration))
+$objectRoot = [System.IO.Path]::GetFullPath((Join-Path $outputRoot 'obj'))
 $targetRoot = [System.IO.Path]::GetFullPath((Join-Path $objectRoot 'cargo-target'))
 $cargoHome = [System.IO.Path]::GetFullPath((Join-Path $objectRoot 'cargo-home'))
 $stage = [System.IO.Path]::GetFullPath((Join-Path $objectRoot "online-sync-stage\$Configuration-$PID"))
 $mainDelivery = [System.IO.Path]::GetFullPath((Join-Path $output 'IssacOnlineSync.exe'))
 $helperDelivery = [System.IO.Path]::GetFullPath((Join-Path $output 'IssacOnlineSync.Helper.x86.exe'))
 $oldDeliveries = @(
-    'IsaacSyncV2.Injector.exe',
-    'IsaacSyncV2.Injector.dll',
-    'IsaacSyncV2.Injector.deps.json',
-    'IsaacSyncV2.Injector.runtimeconfig.json',
-    'IsaacSyncV2.Injector.pdb'
+    'IsaacSync.Injector.exe',
+    'IsaacSync.Injector.dll',
+    'IsaacSync.Injector.deps.json',
+    'IsaacSync.Injector.runtimeconfig.json',
+    'IsaacSync.Injector.pdb'
 ) | ForEach-Object { [System.IO.Path]::GetFullPath((Join-Path $output $_)) }
 $intermediateDeliveries = @(
-    'IsaacSyncV2.Native.exp',
-    'IsaacSyncV2.Native.lib',
-    'IsaacSyncV2.Native.pdb',
-    'IsaacSyncV2.Native.Tests.pdb'
+    'IsaacSync.Native.exp',
+    'IsaacSync.Native.lib',
+    'IsaacSync.Native.pdb',
+    'IsaacSync.Native.Tests.pdb'
 ) | ForEach-Object { [System.IO.Path]::GetFullPath((Join-Path $output $_)) }
 
 foreach ($path in @($output, $objectRoot, $targetRoot, $cargoHome, $stage)) {
-    if (-not $path.StartsWith([System.IO.Path]::GetFullPath((Join-Path $repository 'out\M6')), [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "拒绝使用 M6 输出根之外的路径：$path"
+    if (-not $path.StartsWith($outputRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "拒绝使用 $productVersion 输出根之外的路径：$path"
     }
 }
 
@@ -50,13 +59,24 @@ if ($Clean) {
 }
 
 try {
-    $version = (& rustc +stable --version 2>&1 | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or -not $version.StartsWith('rustc 1.96.0 ')) {
-        throw "IssacOnlineSync 要求 Rust 1.96.0，当前 stable 为：$version"
+    $rustcVersion = (& rustc +stable --version 2>&1 | Out-String).Trim()
+    if ($LASTEXITCODE -ne 0 -or -not $rustcVersion.StartsWith('rustc 1.96.0 ')) {
+        throw "IssacOnlineSync 要求 Rust 1.96.0，当前 stable 为：$rustcVersion"
     }
     $env:RUSTUP_TOOLCHAIN = 'stable'
     $env:CARGO_HOME = $cargoHome
     $env:CARGO_NET_GIT_FETCH_WITH_CLI = 'true'
+    $metadata = (& cargo metadata --locked --no-deps --format-version 1 `
+        --manifest-path (Join-Path $workspace 'Cargo.toml') 2>&1 | Out-String)
+    if ($LASTEXITCODE -ne 0) { throw "Cargo metadata 读取失败：$metadata" }
+    $localPackages = @(($metadata | ConvertFrom-Json).packages | Where-Object {
+        $_.name -in @('issac-online-sync', 'issac-online-sync-core', 'issac-online-sync-helper')
+    })
+    if ($localPackages.Count -ne 3 -or @($localPackages | Where-Object {
+        $_.version -ne $productVersion
+    }).Count -ne 0) {
+        throw "Cargo workspace 包版本必须全部等于 VERSION $productVersion。"
+    }
     $cargoArguments = @(
         'build',
         '--locked',

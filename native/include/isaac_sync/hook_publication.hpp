@@ -2,7 +2,7 @@
 
 #include <Windows.h>
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 
 // The wrapper becomes callable the instant the IAT slot changes.  Keep the
 // original target publication and replacement swap in one helper so callers
@@ -17,4 +17,4 @@ inline void PublishOriginalBeforeIatReplacement(Function& published_original,
     InterlockedExchangePointer(slot, replacement);
 }
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

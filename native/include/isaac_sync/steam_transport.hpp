@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 
 constexpr int kSteamReliableSendMode = 2;
 constexpr std::uint32_t kSteamDrainLimit = 256;
@@ -66,4 +66,4 @@ private:
     std::uint16_t retired_local_slot_ = UINT16_MAX;
 };
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

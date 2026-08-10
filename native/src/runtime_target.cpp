@@ -1,4 +1,5 @@
 #include "isaac_sync/runtime_target.hpp"
+#include "isaac_sync/version.hpp"
 
 #include <cstring>
 #include <filesystem>
@@ -6,7 +7,7 @@
 #include <iterator>
 #include <vector>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 namespace {
 
 bool MatchPattern(const std::uint8_t* address, const int* pattern, std::size_t count)
@@ -153,7 +154,7 @@ bool ComputeBuildFingerprint(Hash256& output)
     AppendU16(bytes, kMaximumPeerCount);
     AppendU16(bytes, kFullMeshTopologyId);
     AppendU32(bytes, kRequiredCapabilities);
-    constexpr char product[] = "IsaacSyncV2-M6";
+    constexpr char product[] = "IsaacSync-" ISAAC_SYNC_PRODUCT_VERSION;
     bytes.insert(bytes.end(), product, product + sizeof(product) - 1);
     constexpr char implementation_revision[] = "typed-payload-derived-port-v5-r1";
     bytes.insert(bytes.end(), implementation_revision,
@@ -168,4 +169,4 @@ bool ComputeBuildFingerprint(Hash256& output)
     return Sha256(bytes.data(), bytes.size(), output);
 }
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

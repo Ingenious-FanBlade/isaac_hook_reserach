@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 
 // The target routine returns a C++ bool in x86 AL.  EAX[31:8] is not part of
 // the ABI and may retain arbitrary data when AL is zero.
@@ -51,4 +51,4 @@ bool InstallIatPatch(HMODULE module, const char* name, void* replacement, IatPat
                      void* volatile* published_original);
 bool RestoreIatPatch(IatPatch& patch);
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

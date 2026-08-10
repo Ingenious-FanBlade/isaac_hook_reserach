@@ -1,4 +1,5 @@
 #include "isaac_sync/protocol.hpp"
+#include "isaac_sync/version.hpp"
 
 #include <Windows.h>
 #include <bcrypt.h>
@@ -10,7 +11,7 @@
 
 #pragma comment(lib, "bcrypt.lib")
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 namespace {
 
 std::uint32_t Crc32Update(std::uint32_t crc, const std::uint8_t* bytes, std::size_t size) {
@@ -133,7 +134,7 @@ CustomFrameOpV2 MakeInt32Operation(std::uint16_t port, std::uint16_t opcode,
 bool MakeFloat64Operation(std::uint16_t port, std::uint16_t opcode, double payload,
                           CustomFrameOpV2& output) {
     static_assert(sizeof(double) == sizeof(std::uint64_t),
-                  "M6 requires IEEE-754 binary64 lua_Number");
+                  "typed payloads require IEEE-754 binary64 lua_Number");
     output = {};
     if (!port || !std::isfinite(payload)) return false;
     output.port = port;
@@ -158,7 +159,7 @@ bool DecodeInt32Payload(const CustomFrameOpV2& operation, std::int32_t& output) 
 
 bool DecodeFloat64Payload(const CustomFrameOpV2& operation, double& output) {
     static_assert(sizeof(double) == sizeof(std::uint64_t),
-                  "M6 requires IEEE-754 binary64 lua_Number");
+                  "typed payloads require IEEE-754 binary64 lua_Number");
     output = 0.0;
     if (!IsCanonicalOperation(operation) ||
         operation.payload_kind != static_cast<std::uint8_t>(PayloadKind::Float64)) {
@@ -416,7 +417,8 @@ bool ComputeRosterHash(const std::uint64_t* sorted_steam_ids,
     if (!sorted_steam_ids || !player_slots_in_game_order || peer_count < 2 ||
         peer_count > kMaximumPeerCount) return false;
     std::vector<std::uint8_t> bytes;
-    static constexpr char domain[] = "IsaacSyncV2/M6/roster-v5";
+    static constexpr char domain[] =
+        "IsaacSync/" ISAAC_SYNC_PRODUCT_VERSION "/roster-v5";
     bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
     AppendU16(bytes, peer_count);
     std::uint64_t previous = 0;
@@ -442,7 +444,8 @@ bool ComputePeerToken(const SessionId& session, std::uint64_t steam_id,
     output = 0;
     if (!steam_id) return false;
     std::vector<std::uint8_t> bytes;
-    static constexpr char domain[] = "IsaacSyncV2/M6/peer-token";
+    static constexpr char domain[] =
+        "IsaacSync/" ISAAC_SYNC_PRODUCT_VERSION "/peer-token";
     bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
     bytes.insert(bytes.end(), session.begin(), session.end());
     AppendU64(bytes, steam_id);
@@ -453,4 +456,4 @@ bool ComputePeerToken(const SessionId& session, std::uint64_t steam_id,
     return true;
 }
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

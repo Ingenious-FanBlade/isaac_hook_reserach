@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 
 enum class LocalSteamIdResult {
     Waiting,
@@ -73,4 +73,4 @@ PlayerIndexQueryResult QueryPlayerIndexForSlot(const GroupRoster& roster,
                                                std::int64_t sender_slot,
                                                std::uint16_t& player_index);
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

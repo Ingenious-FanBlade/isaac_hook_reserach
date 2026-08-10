@@ -16,7 +16,7 @@ use windows::Win32::Foundation::HWND;
 use crate::supervisor::{ModelSnapshot, Supervisor, TargetView};
 use crate::win32;
 
-const TITLE: &str = "IssacOnlineSync";
+const TITLE: &str = concat!("IssacOnlineSync ", env!("CARGO_PKG_VERSION"));
 const NOTIFICATION_PREFIX: &str = "issac-online-sync-injected-";
 const WINDOW_WIDTH: f32 = 960.0;
 const WINDOW_HEIGHT: f32 = 720.0;
@@ -275,7 +275,7 @@ impl Render for Dashboard {
                             .text_xs()
                             .text_color(rgb(SIGNAL))
                             .child(format!(
-                                "PROTO 5  /  ABI {}  /  ISM6  /  {:08x}",
+                                "PROTO 5  /  ABI {}  /  IS10  /  {:08x}",
                                 IpcLayout::ABI_VERSION,
                                 IpcLayout::MAGIC
                             )),
@@ -361,7 +361,7 @@ fn render_empty_state() -> Div {
                         .mt_2()
                         .text_sm()
                         .text_color(rgb(MUTED))
-                        .child("启动游戏后自动注入 M6 Native DLL，并记录 typed JSONL。"),
+                        .child("启动游戏后自动注入 1.0.0 Native DLL，并记录 typed JSONL。"),
                 ),
         )
 }
@@ -595,7 +595,7 @@ fn metric(label: &'static str, value: String) -> Div {
 
 fn render_snapshot_panel(snapshot: Option<&IpcSnapshot>) -> Div {
     let text = snapshot.map_or_else(
-        || "尚无 snapshot。连接 M6 IPC 后显示完整字段。".to_owned(),
+        || "尚无 snapshot。连接 1.0.0 IPC 后显示完整字段。".to_owned(),
         |snapshot| format!("{snapshot:#?}"),
     );
     panel("SNAPSHOT", "ABI 5 shared state").child(

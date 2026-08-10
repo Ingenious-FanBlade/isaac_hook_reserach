@@ -1,4 +1,5 @@
 #include "isaac_sync/session.hpp"
+#include "isaac_sync/version.hpp"
 
 #include "isaac_sync/frame_store.hpp"
 
@@ -6,7 +7,7 @@
 #include <cstring>
 #include <vector>
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 namespace {
 
 void AppendU16(std::vector<std::uint8_t>& bytes, std::uint16_t value) {
@@ -275,7 +276,8 @@ bool GroupSessionProtocolEngine::ComputeHandshakeHash(std::uint32_t activation_f
                                                       Hash256& output) const {
     if (!activation_frame || !session_bound_) return false;
     std::vector<std::uint8_t> bytes;
-    static constexpr char domain[] = "IsaacSyncV2/M6/handshake-v5";
+    static constexpr char domain[] =
+        "IsaacSync/" ISAAC_SYNC_PRODUCT_VERSION "/handshake-v5";
     bytes.insert(bytes.end(), domain, domain + sizeof(domain) - 1);
     AppendU16(bytes, kProtocolVersion);
     bytes.insert(bytes.end(), session_.begin(), session_.end());
@@ -583,4 +585,4 @@ bool GroupSessionProtocolEngine::ActivateIfReady(std::uint32_t frame) {
     return true;
 }
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

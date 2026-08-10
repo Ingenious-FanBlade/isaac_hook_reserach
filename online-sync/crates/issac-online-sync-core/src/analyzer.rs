@@ -455,7 +455,7 @@ fn parse(path: &Path, file_index: usize) -> Result<ParsedLog, AnalyzeError> {
         let error_value = u32_field(&root, "error", path, line_number)?;
         let error = NativeErrorCode::try_from(error_value).map_err(|_| {
             AnalyzeError::Input(format!(
-                "{}:{line_number} 包含未知 M6 Native 错误码 {error_value}。",
+                "{}:{line_number} 包含未知 Native 错误码 {error_value}。",
                 path.display()
             ))
         })?;

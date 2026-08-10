@@ -2,7 +2,7 @@
 
 #include <array>
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 
 bool SteamSidecarMeshTransport::Send(std::uint16_t recipient_slot,
                                      const PacketBuffer& packet) {
@@ -60,4 +60,4 @@ SteamDrainResult SteamSidecarMeshTransport::Drain(ISteamPacketConsumer& consumer
     return SteamDrainResult::None;
 }
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

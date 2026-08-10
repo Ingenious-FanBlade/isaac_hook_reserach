@@ -1,33 +1,53 @@
-# Isaac Sync V2/M6 Native candidate
+# Isaac Sync 1.0.0
 
-`codex/dll` 已在 M5-fixed 的 2–4 peer full-mesh 与冻结玩家映射基础上实现 M6 Native：protocol 5、16-byte typed operation、Int32/Float64 payload、`syncId` 派生 port、IPC ABI 5，以及保留 `GetPlayerIndexForSlot` 的七项 Lua API。
+Isaac Sync 为《以撒的结合：忏悔》提供确定性的 2–4 人自定义同步操作。正式版包含 Win32 Native DLL、Rust/GPUI 自动注入器、x86 Helper、JSONL group analyzer、Native.Tests 和两个示例 Mod。
 
-本分支是 Native-only 交付。`v2/online-sync` 中的 Rust/GPUI 注入器仍为 M5-fixed，不能与 M6 DLL 配套运行，也不在本分支构建。完整设计见 [M6 设计](../docs/custom-sync-v2-m6-design.md)，注入器同步见 [M6 适配交接](../docs/custom-sync-v2-m6-injector-adaptation.md)。
+产品版本由根目录 [VERSION](VERSION) 统一声明。当前版本为 `1.0.0`，后续迭代使用语义化版本，不再使用里程碑编号。
 
-## 构建与离线门禁
+## 工程结构
 
-在仓库根目录的 Developer PowerShell 中只构建两个 C++ 项目，不构建会带入旧 Rust wrapper 的完整 solution：
+- `native`：注入游戏的 Win32 Native DLL。
+- `native-tests`：wire、frame store、session、IPC ABI 和 fail-closed 回归测试。
+- `online-sync`：`IssacOnlineSync`、x86 Helper、IPC reader、JSONL 与 analyzer。
+- `test-mod`：typed payload smoke 与 K-to-Treasure-Room 示例。
+- `docs`：正式协议、Lua API、注入器设计与逆向研究记录。
+
+## 构建与测试
+
+在仓库根目录的 Developer PowerShell 中执行：
 
 ```powershell
-& msbuild.exe v2\native-tests\IsaacSyncV2.Native.Tests.vcxproj /m /p:Configuration=Debug /p:Platform=Win32
-& .\out\M6\Debug\IsaacSyncV2.Native.Tests.exe
-& msbuild.exe v2\native\IsaacSyncV2.Native.vcxproj /m /p:Configuration=Debug /p:Platform=Win32
+& msbuild.exe .\IsaacSync.sln /restore /m /p:Configuration=Debug /p:Platform=Win32
+& .\out\1.0.0\Debug\IsaacSync.Native.Tests.exe
+& .\out\1.0.0\Debug\IssacOnlineSync.exe --self-test
+& .\online-sync\tests\run-win32-fixtures.ps1 -Configuration Debug
 
-& msbuild.exe v2\native-tests\IsaacSyncV2.Native.Tests.vcxproj /m /p:Configuration=Release /p:Platform=Win32
-& .\out\M6\Release\IsaacSyncV2.Native.Tests.exe
-& msbuild.exe v2\native\IsaacSyncV2.Native.vcxproj /m /p:Configuration=Release /p:Platform=Win32
+& msbuild.exe .\IsaacSync.sln /restore /m /p:Configuration=Release /p:Platform=Win32
+& .\out\1.0.0\Release\IsaacSync.Native.Tests.exe
+& .\out\1.0.0\Release\IssacOnlineSync.exe --self-test
 ```
 
-本分支只交付：
+Rust 门禁：
 
-- `out/M6/<Configuration>/IsaacSyncV2.Native.dll`
-- `out/M6/<Configuration>/IsaacSyncV2.Native.Tests.exe`
+```powershell
+Set-Location .\online-sync
+cargo fmt --all -- --check
+cargo clippy --locked -p issac-online-sync-core -p issac-online-sync --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+cargo clippy --locked -p issac-online-sync-helper --target i686-pc-windows-msvc --all-targets -- -D warnings
+cargo test --locked -p issac-online-sync-core -p issac-online-sync --target x86_64-pc-windows-msvc
+cargo test --locked -p issac-online-sync-helper --target i686-pc-windows-msvc
+```
 
-`IssacOnlineSync.exe` 与 `IssacOnlineSync.Helper.x86.exe` 的 M6 版本由 `codex/injector` 同步后生成。构建不得改变 `out/M4`、`out/M5` 或 `out/M5-fixed`。
+正式交付目录为 `out/1.0.0/<Configuration>`，包含：
 
-## Lua API 与 smoke Mod
+- `IsaacSync.Native.dll`
+- `IsaacSync.Native.Tests.exe`
+- `IssacOnlineSync.exe`
+- `IssacOnlineSync.Helper.x86.exe`
 
-M6 暴露七项 API：
+## Lua API
+
+1.0.0 暴露七项 API：
 
 ```lua
 Isaac.Sync.Register(syncId, version, handler)  -- port | nil, error
@@ -43,13 +63,23 @@ Isaac.Sync.Send(port, opcode, payload)          -- targetFrame | nil, error
 
 `Start` 保持无参与幂等，但第一次成功调用只记录 Start 意图，不在 Mod 回调中立即冻结 manifest。Native 会在包含该调用的完整 simulation Lua callback 成功返回后统一冻结；同一 callback sweep 中后执行的其它 Mod 仍可以 `Register`，并自动进入最终 canonical manifest。callback 返回错误时保持收集状态，等待下一次成功边界。manifest 真正冻结后的晚到注册仍返回 `manifest frozen`。
 
-测试 Mod 位于 `v2/test-mod/isaac-sync-v2-m6-typed-payload-smoke`。它验证派生 port `57458`、M5-fixed 玩家映射、integer/float 子类型、连续 ordinal，以及三次非法浮点发送不会污染后续合法发送。只有在 ABI 5 注入器同步完成后，才能把该 Mod 用于真实联机会话。
+测试 Mod 位于 `test-mod/isaac-sync-typed-payload-smoke`，固定 sync ID 为 `dev.isaacsync.typed-payload-smoke`，派生 port 为 `43000`。`test-mod/isaac-k-to-treasure-room` 展示了如何保存 `Register` 返回的 port 并发送确定性操作。
 
-## 隔离与后续验收
+## 正式身份
 
 - wire：protocol `5`，required capabilities `0b1111`，最大 packet `312` bytes。
-- IPC：`ISM6`、ABI `5`、`Local\IsaacSyncV2.M6.<pid>`、mapping `1,967,200` bytes。
+- IPC：`IS10`、ABI `5`、`Local\IsaacSync.1.0.0.<pid>`、mapping `1,967,200` bytes。
+- fingerprint：`IsaacSync-1.0.0`。
+- JSONL：`isaac-sync-1.0.0-<pid>-<timestamp>.jsonl`。
 - operation：`CustomFrameOpV2` 16 bytes；None 只允许全零 no-op，Int32 高 32 位为零，Float64 只允许规范有限值和正零。
-- output：`out/M6`；旧 M4/M5/M5-fixed 产品与日志不得混用。
+- output：`out/1.0.0`。
 
-当前完成标准是 Win32 Debug/Release Native 与 Native.Tests 项目级离线门禁。Rust self-test、fixture、fmt/clippy/test、完整产品构建、JSONL group analyzer，以及真实 Steam 2/3/4 peer 的延迟、退出和新局重建测试，均留给注入器同步后的联合发布验收。
+所有 endpoint 必须部署字节相同的 1.0.0 DLL、注入器、Helper 和 Mod。产品身份不同、protocol 不为 5、IPC ABI 不为 5、manifest/roster/capability 不一致时均 fail closed。
+
+## 文档
+
+- [正式同步协议](docs/custom-sync-design.md)
+- [Lua API 参考](docs/isaac-sync-lua-api.md)
+- [IssacOnlineSync 设计](docs/issac-online-sync-design.md)
+- [运行时逆向证据](docs/custom-sync-runtime-analysis.md)
+- [完整研究记录](docs/isaac-hook-research.md)

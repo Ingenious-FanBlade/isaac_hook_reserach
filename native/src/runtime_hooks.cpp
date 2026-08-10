@@ -6,7 +6,7 @@
 #include <limits>
 #include <vector>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 namespace {
 
 std::vector<HANDLE> SuspendOtherThreads()
@@ -189,4 +189,4 @@ bool RestoreIatPatch(IatPatch& patch)
     return restored;
 }
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

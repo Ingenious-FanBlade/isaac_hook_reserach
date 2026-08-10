@@ -1,13 +1,13 @@
 local KToTreasureRoom = RegisterMod("K to Treasure Room", 1)
 local game = Game()
 
--- This manifest must be byte-for-byte identical on all M5 peers.
+-- This manifest must be byte-for-byte identical on every peer.
 local SYNC_ID = "dev.isaacsync.k-to-treasure-room"
 local SYNC_VERSION = 1
-local PORT = 0x1202
 local OPCODE_GO_TO_TREASURE = 1
 
 local registered = false
+local syncPort = nil
 local startRequested = false
 local initializationFailed = false
 local activeSession = false
@@ -104,14 +104,15 @@ local function getSync()
     end
 
     if not registered then
-        local ok, registerError = sync.Register(SYNC_ID, SYNC_VERSION, PORT, onSyncOperation)
-        if not ok then
+        local port, registerError = sync.Register(SYNC_ID, SYNC_VERSION, onSyncOperation)
+        if port == nil then
             initializationFailed = true
             log("Isaac.Sync.Register failed: " .. tostring(registerError))
             return nil
         end
+        syncPort = port
         registered = true
-        log("Isaac.Sync registered")
+        log("Isaac.Sync registered on derived port " .. tostring(syncPort))
     end
 
     if not startRequested then
@@ -154,7 +155,8 @@ function KToTreasureRoom:OnPostUpdate()
 
     -- This only queues a future deterministic frame. The local and remote
     -- games both transition later through onSyncOperation.
-    local targetFrame, sendError = sync.Send(PORT, OPCODE_GO_TO_TREASURE, treasureRoomIndex)
+    local targetFrame, sendError = sync.Send(
+        syncPort, OPCODE_GO_TO_TREASURE, treasureRoomIndex)
     if targetFrame == nil then
         log("Isaac.Sync.Send failed: " .. tostring(sendError))
         return

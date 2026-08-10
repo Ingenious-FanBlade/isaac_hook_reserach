@@ -122,12 +122,12 @@ mod tests {
             protocol: 1,
             operation: HelperOperation::Inject,
             pid: 1234,
-            dll_path: r"C:\game\IsaacSyncV2.Native.dll".into(),
+            dll_path: r"C:\game\IsaacSync.Native.dll".into(),
         };
         let json = serde_json::to_string(&request).unwrap();
         assert_eq!(
             json,
-            r#"{"protocol":1,"operation":"inject","pid":1234,"dllPath":"C:\\game\\IsaacSyncV2.Native.dll"}"#
+            r#"{"protocol":1,"operation":"inject","pid":1234,"dllPath":"C:\\game\\IsaacSync.Native.dll"}"#
         );
         let with_unknown = json.replace("}", ",\"futureField\":true}");
         assert_eq!(

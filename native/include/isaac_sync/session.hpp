@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <string>
 
-namespace isaac_sync::v2 {
+namespace isaac_sync {
 
 constexpr std::uint64_t kHandshakeTimeoutMs = 10000;
 constexpr std::uint32_t kRosterEndConfirmations = 2;
@@ -163,4 +163,4 @@ private:
     std::array<std::uint64_t, kMaximumPeerCount> received_packets_{};
 };
 
-} // namespace isaac_sync::v2
+} // namespace isaac_sync

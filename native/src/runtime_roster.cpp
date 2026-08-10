@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstring>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 namespace {
 
 using SteamGetHUserFn = std::int32_t(__cdecl*)();
@@ -226,4 +226,4 @@ PlayerIndexQueryResult QueryPlayerIndexForSlot(const GroupRoster& roster,
     return PlayerIndexQueryResult::Ready;
 }
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

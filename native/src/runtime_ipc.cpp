@@ -2,7 +2,7 @@
 
 #include <cstring>
 
-namespace isaac_sync::v2::runtime {
+namespace isaac_sync::runtime {
 
 extern HANDLE g_mapping;
 extern SharedControlBlockV5* g_shared;
@@ -153,4 +153,4 @@ void CloseSharedControlBlock()
     }
 }
 
-} // namespace isaac_sync::v2::runtime
+} // namespace isaac_sync::runtime

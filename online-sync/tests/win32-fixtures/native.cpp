@@ -5,7 +5,7 @@
 #include <cstring>
 
 namespace {
-constexpr std::uint32_t kMagic = 0x364D5349;
+constexpr std::uint32_t kMagic = 0x30315349;
 constexpr std::uint32_t kAbi = 5;
 constexpr std::uint32_t kSharedSize = 1967200;
 constexpr std::uint32_t kEventOffset = 1120;
@@ -26,7 +26,7 @@ void CloseMapping() {
 
 bool PublishMapping() {
     wchar_t name[96]{};
-    if (swprintf_s(name, L"Local\\IsaacSyncV2.M6.%lu", GetCurrentProcessId()) < 0) {
+    if (swprintf_s(name, L"Local\\IsaacSync.1.0.0.%lu", GetCurrentProcessId()) < 0) {
         return false;
     }
     g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kSharedSize, name);
