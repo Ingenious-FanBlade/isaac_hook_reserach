@@ -1,6 +1,0 @@
-<metadata>
-  <name>Isaac Sync V2 M4 Smoke</name>
-  <directory>isaac-sync-v2-m4-smoke</directory>
-  <id>isaac-sync-v2-m4-smoke</id>
-  <description>Exercises protocol v2 fixed integer Send and deterministic Lua dispatch.</description>
-</metadata>

@@ -1,6 +1,0 @@
-<metadata>
-  <name>Isaac Sync V2 M5 Multi-Peer Smoke</name>
-  <directory>isaac-sync-v2-m5-multipeer-smoke</directory>
-  <id>isaac-sync-v2-m5-multipeer-smoke</id>
-  <description>Exercises protocol v3 full-mesh Send and 2-4 peer deterministic dispatch.</description>
-</metadata>

@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<metadata>
-  <name>Isaac Sync V2 M3 Smoke</name>
-  <directory>isaac-sync-v2-m3-smoke</directory>
-  <id>isaac-sync-v2-m3-smoke</id>
-  <description>Registers the fixed V2/M3 no-op manifest and starts the sidecar.</description>
-  <version>1.0</version>
-</metadata>
