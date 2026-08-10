@@ -179,6 +179,7 @@ void LocalFrameSealer::Reset(std::uint32_t first_frame) {
     next_frame_ = first_frame;
     consumed_through_ = UINT32_MAX;
     pending_count_ = 0;
+    next_queue_frame_ = first_frame;
     initialized_ = true;
     exhausted_ = false;
 }
@@ -197,8 +198,31 @@ FrameStoreResult LocalFrameSealer::Queue(std::uint32_t frame,
     }
     const auto result = store_.InsertAs(frame, operation, current_frame,
                                         FrameSlotState::PendingLocal);
-    if (result == FrameStoreResult::Inserted) ++pending_count_;
+    if (result == FrameStoreResult::Inserted) {
+        ++pending_count_;
+        next_queue_frame_ = (std::max)(next_queue_frame_,
+                                       static_cast<std::uint64_t>(frame) + 1u);
+    }
     return result;
+}
+
+FrameStoreResult LocalFrameSealer::QueueNext(std::uint32_t earliest_frame,
+                                              const CustomFrameOpV2& operation,
+                                              std::uint32_t current_frame,
+                                              std::uint32_t& assigned_frame) {
+    assigned_frame = UINT32_MAX;
+    if (!initialized_) return FrameStoreResult::StateViolation;
+    if (exhausted_) return FrameStoreResult::Overflow;
+    if (IsNoOp(operation) || !IsCanonicalOperation(operation)) {
+        return FrameStoreResult::InvalidOperation;
+    }
+    const std::uint64_t candidate = (std::max)(
+        (std::max)(static_cast<std::uint64_t>(earliest_frame),
+                   static_cast<std::uint64_t>(next_frame_)),
+        next_queue_frame_);
+    if (candidate > UINT32_MAX) return FrameStoreResult::Overflow;
+    assigned_frame = static_cast<std::uint32_t>(candidate);
+    return Queue(assigned_frame, operation, current_frame);
 }
 
 FrameStoreResult LocalFrameSealer::PrepareBatch(std::uint32_t seal_target,

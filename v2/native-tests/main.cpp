@@ -833,6 +833,97 @@ void TestFrameStoreAtomicBatchAndSealer() {
     CHECK(sealer.Contains(200) && sealer.Contains(203));
 }
 
+void TestLocalFrameSealerFifoQueue() {
+    LocalFrameSealer sealer;
+    sealer.Reset(100);
+    std::uint32_t target = 0;
+    CustomFrameOpV2 invalid{};
+    invalid.opcode = 1;
+    CHECK(sealer.QueueNext(112, invalid, 100, target) ==
+          FrameStoreResult::InvalidOperation);
+    CHECK(target == UINT32_MAX && sealer.PendingCount() == 0);
+
+    const std::array<CustomFrameOpV2, 3> mod_operations{{
+        IntOperation(0x1201, 1, 11),
+        FloatOperation(0x2202, 2, 22.5),
+        IntOperation(0x3303, 3, 33),
+    }};
+    for (std::uint32_t index = 0; index < mod_operations.size(); ++index) {
+        CHECK(sealer.QueueNext(112, mod_operations[index], 100, target) ==
+              FrameStoreResult::Inserted);
+        CHECK(target == 112 + index);
+    }
+    CHECK(sealer.PendingCount() == mod_operations.size());
+    SealedFrameBatch mod_batch{};
+    CHECK(sealer.PrepareBatch(114, mod_batch) == FrameStoreResult::Inserted);
+    CHECK(mod_batch.first_frame == 100 && mod_batch.count == 15);
+    for (std::uint32_t index = 0; index < mod_operations.size(); ++index) {
+        CHECK(std::memcmp(&mod_batch.records[12 + index], &mod_operations[index],
+                          sizeof(CustomFrameOpV2)) == 0);
+    }
+
+    sealer.Reset(200);
+    for (std::uint32_t index = 0; index < 20; ++index) {
+        const CustomFrameOpV2 operation = IntOperation(
+            index % 2 == 0 ? 0x1201 : 0x2202,
+            static_cast<std::uint16_t>(index), static_cast<std::int32_t>(index));
+        CHECK(sealer.QueueNext(200, operation, 200, target) ==
+              FrameStoreResult::Inserted);
+        CHECK(target == 200 + index);
+    }
+    SealedFrameBatch first_batch{};
+    CHECK(sealer.PrepareBatch(219, first_batch) == FrameStoreResult::Inserted);
+    CHECK(first_batch.first_frame == 200 && first_batch.count == kMaxBatchRecords);
+    CHECK(sealer.CommitBatch(first_batch) == FrameStoreResult::Inserted);
+    CHECK(sealer.NextUnsealedFrame() == 216 && sealer.PendingCount() == 4);
+    const CustomFrameOpV2 appended = FloatOperation(0x3303, 20, 20.5);
+    CHECK(sealer.QueueNext(213, appended, 201, target) == FrameStoreResult::Inserted);
+    CHECK(target == 220 && sealer.PendingCount() == 5);
+    SealedFrameBatch second_batch{};
+    CHECK(sealer.PrepareBatch(220, second_batch) == FrameStoreResult::Inserted);
+    CHECK(second_batch.first_frame == 216 && second_batch.count == 5);
+    CHECK(std::memcmp(&second_batch.records[4], &appended, sizeof(appended)) == 0);
+
+    constexpr std::uint32_t capacity_online_frame = 1000;
+    constexpr std::uint32_t capacity_earliest_frame =
+        capacity_online_frame + kLeadFrames;
+    constexpr std::uint32_t capacity_count = kMaxFutureWindow - kLeadFrames + 1u;
+    sealer.Reset(capacity_online_frame);
+    const CustomFrameOpV2 repeated = IntOperation(0x1201, 1, 1);
+    for (std::uint32_t index = 0; index < capacity_count; ++index) {
+        CHECK(sealer.QueueNext(capacity_earliest_frame, repeated,
+                               capacity_online_frame, target) ==
+              FrameStoreResult::Inserted);
+        CHECK(target == capacity_earliest_frame + index);
+    }
+    CHECK(sealer.PendingCount() == capacity_count);
+    CHECK(sealer.QueueNext(capacity_earliest_frame, repeated,
+                           capacity_online_frame, target) == FrameStoreResult::Window);
+    CHECK(target == capacity_online_frame + kMaxFutureWindow + 1u);
+    CHECK(sealer.PendingCount() == capacity_count);
+    CHECK(sealer.QueueNext(capacity_earliest_frame, repeated,
+                           capacity_online_frame + 1u, target) ==
+          FrameStoreResult::Inserted);
+    CHECK(target == capacity_online_frame + kMaxFutureWindow + 1u);
+
+    const std::uint32_t last_online_frame = UINT32_MAX - kLeadFrames;
+    sealer.Reset(last_online_frame);
+    std::uint32_t earliest = UINT32_MAX;
+    CHECK(ComputeSendTarget(last_online_frame, kLeadFrames,
+                            sealer.NextUnsealedFrame(), sealer.Exhausted(), earliest) ==
+          FrameStoreResult::Inserted);
+    CHECK(earliest == UINT32_MAX);
+    CHECK(sealer.QueueNext(earliest, repeated, last_online_frame, target) ==
+          FrameStoreResult::Inserted);
+    CHECK(target == UINT32_MAX);
+    CHECK(sealer.QueueNext(earliest, repeated, last_online_frame, target) ==
+          FrameStoreResult::Overflow);
+    CHECK(target == UINT32_MAX && sealer.PendingCount() == 1);
+    CHECK(ComputeSendTarget(last_online_frame + 1u, kLeadFrames,
+                            sealer.NextUnsealedFrame(), sealer.Exhausted(), earliest) ==
+          FrameStoreResult::Overflow);
+}
+
 void TestDispatcherForAllPeerCounts() {
     for (std::uint16_t count = 2; count <= 4; ++count) {
         std::array<CustomFrameOpV2, kMaximumPeerCount> operations{};
@@ -1016,6 +1107,7 @@ int main() {
     TestTypedPayloadCanonicalizationAndDecoder();
     TestRosterCanonicalizationAndStability();
     TestFrameStoreAtomicBatchAndSealer();
+    TestLocalFrameSealerFifoQueue();
     TestDispatcherForAllPeerCounts();
     TestGroupHandshakeAndCommittedTraffic();
     TestGroupMismatchEarlyRecordAndFanoutRetry();

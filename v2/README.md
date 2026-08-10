@@ -39,7 +39,7 @@ Isaac.Sync.GetPlayerIndexForSlot(senderSlot)   -- playerIndex | nil[, error]
 Isaac.Sync.Send(port, opcode, payload)          -- targetFrame | nil, error
 ```
 
-`Register` 从严格 UTF-8 `syncId` 派生非零 port；不同 ID 的派生碰撞使 manifest 粘性失效。`Send` 根据 Lua 数值子类型编码：Lua integer 只能在 int32 范围内，Lua float 必须有限；本地负零规范为正零，NaN/Infinity 被拒绝且不占 target、不推进 sequence。
+`Register` 从严格 UTF-8 `syncId` 派生非零 port；不同 ID 的派生碰撞使 manifest 粘性失效。`Send` 根据 Lua 数值子类型编码：Lua integer 只能在 int32 范围内，Lua float 必须有限；本地负零规范为正零，NaN/Infinity 被拒绝且不占 target、不推进 sequence。同一 simulation frame 内多个 Mod 的合法 `Send` 按 Lua 调用顺序排入连续未来帧，并分别返回实际 target；队列达到 1024 帧 future window 后，新调用返回 `nil, "send queue full"`，不会阻塞当前原版帧。
 
 `Start` 保持无参与幂等，但第一次成功调用只记录 Start 意图，不在 Mod 回调中立即冻结 manifest。Native 会在包含该调用的完整 simulation Lua callback 成功返回后统一冻结；同一 callback sweep 中后执行的其它 Mod 仍可以 `Register`，并自动进入最终 canonical manifest。callback 返回错误时保持收集状态，等待下一次成功边界。manifest 真正冻结后的晚到注册仍返回 `manifest frozen`。
 

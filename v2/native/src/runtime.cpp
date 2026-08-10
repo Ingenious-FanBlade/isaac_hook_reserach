@@ -1876,25 +1876,28 @@ namespace isaac_sync::v2::runtime
             return RejectLuaSend(state, ErrorCode::LuaSendFrameOverflow,
                                  "target frame unavailable", UINT32_MAX, operation);
         }
-        std::uint32_t target = UINT32_MAX;
+        std::uint32_t earliest_target = UINT32_MAX;
         if (ComputeSendTarget(online_frame, kLeadFrames, g_local_sealer.NextUnsealedFrame(),
-                              g_local_sealer.Exhausted(), target) != FrameStoreResult::Inserted)
+                              g_local_sealer.Exhausted(), earliest_target) !=
+            FrameStoreResult::Inserted)
         {
             return RejectLuaSend(state, ErrorCode::LuaSendFrameOverflow,
                                  "target frame overflow", UINT32_MAX, operation);
         }
-        const FrameStoreResult queued = g_local_sealer.Queue(target, operation, online_frame);
+        std::uint32_t target = UINT32_MAX;
+        const FrameStoreResult queued = g_local_sealer.QueueNext(
+            earliest_target, operation, online_frame, target);
         if (queued != FrameStoreResult::Inserted)
         {
-            const bool occupied = queued == FrameStoreResult::FrameOccupied ||
-                                  queued == FrameStoreResult::Conflict ||
-                                  queued == FrameStoreResult::Duplicate;
-            return RejectLuaSend(state,
-                                 occupied ? ErrorCode::LuaSendFrameOccupied
-                                          : ErrorCode::LuaSendFrameOverflow,
-                                 occupied ? "frame already occupied"
-                                          : "target frame outside local capacity",
-                                 target, operation);
+            const bool queue_full = queued == FrameStoreResult::Window ||
+                                    queued == FrameStoreResult::Capacity;
+            return RejectLuaSend(
+                state, ErrorCode::LuaSendFrameOverflow,
+                queue_full ? "send queue full"
+                           : queued == FrameStoreResult::Overflow
+                               ? "target frame overflow"
+                               : "target frame unavailable",
+                target, operation);
         }
         InterlockedIncrement64(&g_shared->send_accepted);
         InterlockedExchange64(&g_shared->pending_local_records,

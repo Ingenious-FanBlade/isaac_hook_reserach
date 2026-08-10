@@ -211,7 +211,7 @@ Isaac.Sync.Send(port, opcode, payload)         -> targetFrame | nil, error
 - 源码或运算得到的 `1` 是 Int32，`1.0` 是 Float64；数值恰好为整数不会改变其 Lua 子类型；
 - NaN 和正负 Infinity 返回 `nil, "float payload must be finite"`；本地 `-0.0` 规范化后接受。
 
-任何参数/范围/浮点失败都不得占用 target、增加 pending、推进 sealer、生成 FRAME_BATCH、推进链路 sequence 或更新成功计数。成功条件、target 公式、一个 local slot/target 只能有一条 operation、handler 内 Send 和 ACTIVE 限制继续保持 M5。
+任何参数/范围/浮点失败都不得占用 target、增加 pending、推进 queue cursor/sealer、生成 FRAME_BATCH、推进链路 sequence 或更新成功计数。一个 local slot/target 仍只能有一条 operation，但 M6 的合法 `Send` 不再因多个 Mod 竞争同一初始 target 而返回 `frame already occupied`：local sealer 保存单调 queue cursor，实际 target 取 `max(onlineFrame + leadFrames, nextUnsealedFrame, queueCursor)`，成功后 cursor 推进到 target 的下一帧。因此同一 simulation callback 中的调用按 Lua 实际调用顺序获得连续未来帧，handler 内 Send 也追加到已有队尾。target 计算使用 64-bit 中间值；超出 1024 帧 future window 时返回 `nil, "send queue full"`，到达 `uint32` 上限时返回 target overflow，二者都不改变队列。ACTIVE 限制与每个 sender/frame 的单 operation wire 结构保持 M5。
 
 Lua adapter 必须同时解析并验证 `lua_tonumberx` 与 `lua_pushnumber`，并以 `static_assert(sizeof(double) == 8)` 锁定 native 假设。任一 export 缺失时 M6 不绑定不完整 API。
 

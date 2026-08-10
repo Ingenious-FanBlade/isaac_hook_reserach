@@ -95,6 +95,10 @@ public:
     void Reset(std::uint32_t first_frame);
     FrameStoreResult Queue(std::uint32_t frame, const CustomFrameOpV2& operation,
                            std::uint32_t current_frame);
+    FrameStoreResult QueueNext(std::uint32_t earliest_frame,
+                               const CustomFrameOpV2& operation,
+                               std::uint32_t current_frame,
+                               std::uint32_t& assigned_frame);
     FrameStoreResult PrepareBatch(std::uint32_t seal_target, SealedFrameBatch& output) const;
     FrameStoreResult CommitBatch(const SealedFrameBatch& batch);
     bool Contains(std::uint32_t frame) const { return store_.Contains(frame); }
@@ -116,6 +120,7 @@ private:
     std::uint32_t next_frame_ = 0;
     std::uint32_t consumed_through_ = UINT32_MAX;
     std::uint32_t pending_count_ = 0;
+    std::uint64_t next_queue_frame_ = 0;
     bool initialized_ = false;
     bool exhausted_ = false;
 };
