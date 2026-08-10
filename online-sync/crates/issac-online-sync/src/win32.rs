@@ -1,15 +1,22 @@
+use std::ffi::OsStr;
 use std::mem::size_of;
-use std::path::PathBuf;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use issac_online_sync_core::{DiscoveredProcess, ProcessKey};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HWND,
 };
+use windows::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
     Process32FirstW, Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, RRF_RT_REG_SZ,
+    RRF_SUBKEY_WOW6432KEY, RegGetValueW,
 };
 use windows::Win32::System::SystemInformation::{IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_I386};
 use windows::Win32::System::Threading::{
@@ -17,10 +24,12 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, IsWindowVisible, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW,
-    SW_RESTORE, SetForegroundWindow, ShowWindow,
+    IsIconic, IsWindowVisible, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MessageBoxW, SW_RESTORE, SetForegroundWindow, ShowWindow,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
+
+use crate::online_mod;
 
 const TARGET_NAME: &str = "isaac-ng.exe";
 
@@ -81,6 +90,76 @@ pub fn discover_targets() -> Result<Vec<DiscoveredProcess>> {
     }
     targets.sort_by_key(|target| target.key);
     Ok(targets)
+}
+
+pub fn is_target_running() -> Result<bool> {
+    let snapshot =
+        unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.context("无法创建进程快照")?;
+    let snapshot = OwnedHandle(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snapshot.0, &mut entry) }.is_err() {
+        return Ok(false);
+    }
+    loop {
+        if utf16_array(&entry.szExeFile).eq_ignore_ascii_case(TARGET_NAME) {
+            return Ok(true);
+        }
+        if unsafe { Process32NextW(snapshot.0, &mut entry) }.is_err() {
+            return Ok(false);
+        }
+    }
+}
+
+pub fn discover_steam_game_executable() -> Result<PathBuf> {
+    let roots = steam_install_roots();
+    if roots.is_empty() {
+        bail!("没有在 Windows 注册表中找到 Steam 安装目录");
+    }
+    online_mod::locate_steam_game_from_roots(&roots)
+}
+
+pub fn atomic_replace(replaced: &Path, replacement: &Path) -> Result<()> {
+    let replaced = wide_null(replaced.as_os_str());
+    let replacement = wide_null(replacement.as_os_str());
+    unsafe {
+        ReplaceFileW(
+            PCWSTR(replaced.as_ptr()),
+            PCWSTR(replacement.as_ptr()),
+            PCWSTR::null(),
+            REPLACEFILE_WRITE_THROUGH,
+            None,
+            None,
+        )
+    }
+    .context("ReplaceFileW 失败")
+}
+
+pub fn confirm_enable_online_mod(path: &Path) -> bool {
+    let message = format!(
+        "检测到《以撒的结合》尚未完整启用联机 Mod。是否现在启用？\n\n请先关闭游戏，再点击“是”。\n\n程序会修改以下文件并在同目录创建备份：\n{}\n\n游戏更新后可能需要重新启用；参与联机的所有玩家应使用相同的 Mod。\0",
+        path.display()
+    );
+    let message = message.encode_utf16().collect::<Vec<_>>();
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            w!("启用联机 Mod"),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+        .0 == 6
+    }
+}
+
+pub fn show_online_mod_info(message: &str) {
+    show_message("启用联机 Mod", message, false);
+}
+
+pub fn show_online_mod_warning(message: &str) {
+    show_message("联机 Mod 检查", message, true);
 }
 
 fn query_process(pid: u32) -> Result<DiscoveredProcess> {
@@ -189,6 +268,119 @@ pub fn confirm_close(hwnd: HWND, attached_count: usize) -> bool {
         )
         .0 == 6
     }
+}
+
+fn steam_install_roots() -> Vec<PathBuf> {
+    let queries = [
+        (
+            HKEY_CURRENT_USER,
+            "Software\\Valve\\Steam",
+            "SteamPath",
+            RRF_RT_REG_SZ,
+        ),
+        (
+            HKEY_CURRENT_USER,
+            "Software\\Valve\\Steam",
+            "InstallPath",
+            RRF_RT_REG_SZ,
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Valve\\Steam",
+            "InstallPath",
+            RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY,
+        ),
+        (
+            HKEY_LOCAL_MACHINE,
+            "SOFTWARE\\Valve\\Steam",
+            "InstallPath",
+            RRF_RT_REG_SZ,
+        ),
+    ];
+    let mut roots = Vec::new();
+    for (root, subkey, value, flags) in queries {
+        let Some(path) = read_registry_string(root, subkey, value, flags) else {
+            continue;
+        };
+        let candidate = PathBuf::from(path);
+        if candidate.is_dir()
+            && !roots.iter().any(|existing: &PathBuf| {
+                existing
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&candidate.to_string_lossy())
+            })
+        {
+            roots.push(candidate);
+        }
+    }
+    roots
+}
+
+fn read_registry_string(
+    root: HKEY,
+    subkey: &str,
+    value: &str,
+    flags: REG_ROUTINE_FLAGS,
+) -> Option<String> {
+    let subkey = wide_null(OsStr::new(subkey));
+    let value = wide_null(OsStr::new(value));
+    let mut byte_count = 0_u32;
+    let first = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            flags,
+            None,
+            None,
+            Some(&mut byte_count),
+        )
+    };
+    if first != ERROR_SUCCESS || byte_count < 2 {
+        return None;
+    }
+    let mut buffer = vec![0_u16; (byte_count as usize).div_ceil(2)];
+    let second = unsafe {
+        RegGetValueW(
+            root,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            flags,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut byte_count),
+        )
+    };
+    if second != ERROR_SUCCESS {
+        return None;
+    }
+    let length = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf16(&buffer[..length]).ok()
+}
+
+fn show_message(title: &str, message: &str, warning: bool) {
+    let title = format!("{title}\0").encode_utf16().collect::<Vec<_>>();
+    let message = format!("{message}\0").encode_utf16().collect::<Vec<_>>();
+    let icon = if warning {
+        MB_ICONWARNING
+    } else {
+        MB_ICONINFORMATION
+    };
+    let _ = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | icon,
+        )
+    };
+}
+
+fn wide_null(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 fn utf16_array(value: &[u16]) -> String {

@@ -13,6 +13,7 @@ use issac_online_sync_core::{IpcEventRecord, IpcLayout, IpcSnapshot, PayloadKind
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 
+use crate::online_mod::{self, EnableOutcome, PatchState};
 use crate::supervisor::{ModelSnapshot, Supervisor, TargetView};
 use crate::win32;
 
@@ -771,6 +772,7 @@ pub fn run() -> i32 {
             return 1;
         }
     };
+    prepare_online_mod();
     let supervisor = match Supervisor::start() {
         Ok(supervisor) => supervisor,
         Err(error) => {
@@ -835,6 +837,76 @@ pub fn run() -> i32 {
     });
     shutdown.shutdown(Duration::from_secs(3));
     0
+}
+
+fn prepare_online_mod() {
+    let path = match win32::discover_steam_game_executable() {
+        Ok(path) => path,
+        Err(error) => {
+            win32::show_online_mod_warning(&format!(
+                "无法自动定位 Steam App 250900，因此没有检查或修改游戏文件。\n\n{error:#}"
+            ));
+            return;
+        }
+    };
+    let state = match online_mod::inspect_file(&path) {
+        Ok(state) => state,
+        Err(error) => {
+            win32::show_online_mod_warning(&format!(
+                "无法安全检查 isaac-ng.exe，程序没有修改游戏文件。\n\n文件：{}\n\n{error:#}",
+                path.display()
+            ));
+            return;
+        }
+    };
+    match online_mod_startup_action(&state) {
+        OnlineModStartupAction::Silent => {}
+        OnlineModStartupAction::Prompt => {
+            if !win32::confirm_enable_online_mod(&path) {
+                return;
+            }
+            match online_mod::enable_file(&path) {
+                Ok(EnableOutcome::AlreadyEnabled) => {
+                    win32::show_online_mod_info("联机 Mod 已经启用，无需再次修改游戏文件。");
+                }
+                Ok(EnableOutcome::Patched { backup_path }) => {
+                    win32::show_online_mod_info(&format!(
+                        "联机 Mod 已启用。\n\n原游戏文件备份：\n{}",
+                        backup_path.display()
+                    ));
+                }
+                Err(error) => {
+                    win32::show_online_mod_warning(&format!(
+                        "无法启用联机 Mod。请根据下方诊断确认游戏文件状态；如果已经生成备份，备份会保留。\n\n{error:#}"
+                    ));
+                }
+            }
+        }
+        OnlineModStartupAction::Warn => {
+            let PatchState::Unsupported(reason) = state else {
+                unreachable!("warn action requires unsupported patch state");
+            };
+            win32::show_online_mod_warning(&format!(
+                "当前 isaac-ng.exe 的机器码不受支持，程序不会猜测地址或修改文件。游戏更新后需要更新补丁特征。\n\n文件：{}\n\n{reason}",
+                path.display()
+            ));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OnlineModStartupAction {
+    Silent,
+    Prompt,
+    Warn,
+}
+
+fn online_mod_startup_action(state: &PatchState) -> OnlineModStartupAction {
+    match state {
+        PatchState::Enabled => OnlineModStartupAction::Silent,
+        PatchState::Disabled | PatchState::Partial => OnlineModStartupAction::Prompt,
+        PatchState::Unsupported(_) => OnlineModStartupAction::Warn,
+    }
 }
 
 fn handle_notification_response(
@@ -941,5 +1013,25 @@ mod tests {
         assert!(!is_activation_key("escape"));
         assert_eq!(status_color("Attached"), rgb(SUCCESS));
         assert_eq!(status_color("ManualRetry"), rgb(DANGER));
+    }
+
+    #[test]
+    fn online_mod_startup_decisions_are_state_driven_and_non_persistent() {
+        assert_eq!(
+            online_mod_startup_action(&PatchState::Enabled),
+            OnlineModStartupAction::Silent
+        );
+        assert_eq!(
+            online_mod_startup_action(&PatchState::Disabled),
+            OnlineModStartupAction::Prompt
+        );
+        assert_eq!(
+            online_mod_startup_action(&PatchState::Partial),
+            OnlineModStartupAction::Prompt
+        );
+        assert_eq!(
+            online_mod_startup_action(&PatchState::Unsupported("fixture".into())),
+            OnlineModStartupAction::Warn
+        );
     }
 }

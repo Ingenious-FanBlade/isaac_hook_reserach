@@ -20,6 +20,7 @@
 ```text
 IssacOnlineSync.exe
 ├─ GPUI 主窗口与 Windows 通知
+├─ Steam App 250900 定位、联机 Mod 静态补丁检查与确认窗口
 ├─ 每秒扫描 isaac-ng.exe 进程
 ├─ Supervisor：目标状态机、重试与多进程协调
 ├─ IPC reader：IS10 / ABI 5 snapshot 与 event ring
@@ -38,6 +39,14 @@ IsaacSync.Native.dll
 ```
 
 `issac-online-sync-core` 不依赖 GPUI，负责 PE 校验、Helper 私有协议、IPC ABI、typed payload、状态模型、JSONL 和 analyzer。主包只拥有 UI、进程扫描、Supervisor 与 CLI。Helper 包不创建 GUI、不写业务日志，也不持有跨请求状态。
+
+## 联机 Mod 静态补丁
+
+无参数 GUI 启动在取得单实例互斥量后、创建 Supervisor 前执行一次联机 Mod preflight。带参数 CLI 不执行该流程。主程序从当前用户及 32/64 位系统 Steam 注册表取得 Steam 根目录，解析 `steamapps/libraryfolders.vdf` 与 `appmanifest_250900.acf`；最终 canonical `isaac-ng.exe` 必须唯一、位于 manifest 对应 library 的 `steamapps/common` 下，并通过 i386 PE EXE 校验。
+
+补丁状态由两组原始/已补丁完整机器码判定：Mod 门禁中的三条条件跳转替换为六个 NOP，analytics 函数首字节由 `PUSH EBP` 替换为 `RET`。每个 site 必须处于“原始恰好一次”或“已补丁恰好一次”；两处均已补丁时静默继续，两处均原始时为 disabled，一原始一已补丁时为 partial，其余均为 unsupported。disabled/partial 每次启动都询问，拒绝不保存偏好；unsupported 每次启动只报告，不写文件。
+
+确认窗口必须包含“请先关闭游戏，再点击‘是’。”，默认按钮为“否”。用户确认后重新枚举 `isaac-ng.exe` 并重新读取、分类目标文件；游戏仍运行、目标变化、权限不足或特征不唯一时立即停止。提交顺序固定为：保留完整备份、在同目录写入并 `sync_all` 临时文件、`ReplaceFileW(REPLACEFILE_WRITE_THROUGH)` 原子替换、重新读取并验证最终文件与预期补丁字节完全相同。首个备份使用 `isaac-ng.exe.bak`；同名备份内容不同则保留并创建时间戳备份。程序不自动提升权限，也不提供恢复按钮。
 
 ## 进程发现与目标状态
 
@@ -191,6 +200,7 @@ IssacOnlineSync.exe --analyze-pair <logA> <logB>
 ## 测试门禁
 
 - Cargo fmt、x64/i686 clippy 和全部 Rust tests。
+- 联机 Mod 纯字节状态、partial 补齐、唯一特征、Steam VDF/manifest 定位、备份轮换和原子替换 fixture。
 - `IssacOnlineSync.exe --self-test`。
 - Win32 fixture：真实 LoadLibrary、typed `IS10` mapping、异构 mapping 隔离、安全卸载和多 host 清理。
 - Native.Tests：wire、session、frame queue、manifest、port、typed payload 与 IPC ABI。

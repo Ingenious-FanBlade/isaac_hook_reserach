@@ -4,6 +4,7 @@
 mod cli;
 mod gui;
 mod helper_client;
+mod online_mod;
 mod supervisor;
 mod win32;
 

@@ -45,6 +45,14 @@ cargo test --locked -p issac-online-sync-helper --target i686-pc-windows-msvc
 - `IssacOnlineSync.exe`
 - `IssacOnlineSync.Helper.x86.exe`
 
+## 启用联机 Mod
+
+无参数启动 `IssacOnlineSync.exe` 时，主程序会从 Steam 注册表、`libraryfolders.vdf` 和 App `250900` manifest 自动定位 `isaac-ng.exe`。若两处联机 Mod 静态补丁尚未完整启用，程序会在启动 Supervisor 前弹窗询问；选择“否”只跳过本次操作，下次启动仍会重新检查和询问。
+
+启用前必须完全关闭游戏。程序只接受唯一的已知原始/已补丁机器码，未知游戏版本或重复特征会 fail closed，不会猜测地址。确认启用后，程序先在游戏目录保留 `isaac-ng.exe.bak`；若该名称已有不同备份，则创建带时间戳的新备份，再通过同目录临时文件原子替换并复验。Steam 更新或验证游戏文件可能还原补丁，之后再次启动注入器即可重新检查。
+
+该功能参考 [Isaac-Online-Modded](https://github.com/xADDBx/Isaac-Online-Modded) 的 game/analytics 双补丁，只修改游戏可执行文件；不修改 External Item Descriptions、Mod Config Menu 或其它第三方 Mod。所有联机端仍必须使用相同的 Mod 文件和 manifest，否则 Isaac Sync 会 fail closed，普通 Mod 本身也可能造成原版联机不同步。
+
 ## Lua API
 
 1.0.0 暴露七项 API：
