@@ -98,7 +98,7 @@ repeat entryCount times:
   derivedPort  : u16
 ```
 
-对以上精确字节做 SHA-256。`Start` 必须在 `manifestInvalid == false` 且至少有一个条目时才能冻结 manifest。正常新局继续保留冻结 manifest、handler refs、派生 port 和 Start 意图。
+对以上精确字节做 SHA-256。`Start` 必须在 `manifestInvalid == false` 且至少有一个条目时才能接受 Start 意图，但不在该 Lua C 调用内立即冻结。Native 在包含首次成功 `Start` 的完整、已验证 simulation `lua_pcallk` 成功返回后才提交 manifest hash 与 frozen flag。在该 callback sweep 的后续 Mod 回调中，`Register` 仍可加入条目并更新待提交 hash；callback 失败、Lua state 变更或 `manifestInvalid` 粘性失效时不冻结。冻结提交只能成功一次，之后的 `Register` 返回 `manifest frozen`。正常新局继续保留冻结 manifest、handler refs、派生 port 和 Start 意图。
 
 ## Protocol v5 Wire 契约
 

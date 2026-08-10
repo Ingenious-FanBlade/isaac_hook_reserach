@@ -78,6 +78,39 @@ private:
     std::atomic<bool> invalid_{false};
 };
 
+enum class ManifestStartRequestResult {
+    EmptyManifest,
+    Requested,
+    AlreadyRequested,
+    AlreadyFrozen,
+};
+
+class ManifestStartGate {
+public:
+    bool CanRegister() const noexcept {
+        return !Frozen();
+    }
+    bool StartRequested() const noexcept {
+        return start_requested_.load(std::memory_order_acquire);
+    }
+    bool Frozen() const noexcept {
+        return frozen_.load(std::memory_order_acquire);
+    }
+    ManifestStartRequestResult RequestStart(std::size_t manifest_count) noexcept;
+    bool TryFreezeAfterCallback(bool callback_succeeded) noexcept;
+    void CancelStartRequest() noexcept {
+        start_requested_.store(false, std::memory_order_release);
+    }
+    void Reset() noexcept {
+        start_requested_.store(false, std::memory_order_release);
+        frozen_.store(false, std::memory_order_release);
+    }
+
+private:
+    std::atomic<bool> start_requested_{false};
+    std::atomic<bool> frozen_{false};
+};
+
 enum class LuaNumericResult {
     Success,
     NotNumber,

@@ -45,6 +45,33 @@ bool LuaAdapter::IsResolved() const
            tolstring && tointegerx && tonumberx && isinteger && pushvalue && ref && unref;
 }
 
+ManifestStartRequestResult ManifestStartGate::RequestStart(
+    std::size_t manifest_count) noexcept
+{
+    if (Frozen())
+        return ManifestStartRequestResult::AlreadyFrozen;
+    if (manifest_count == 0)
+        return ManifestStartRequestResult::EmptyManifest;
+    bool expected = false;
+    if (!start_requested_.compare_exchange_strong(expected, true,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire))
+    {
+        return ManifestStartRequestResult::AlreadyRequested;
+    }
+    return ManifestStartRequestResult::Requested;
+}
+
+bool ManifestStartGate::TryFreezeAfterCallback(bool callback_succeeded) noexcept
+{
+    if (!callback_succeeded || !StartRequested())
+        return false;
+    bool expected = false;
+    return frozen_.compare_exchange_strong(expected, true,
+                                           std::memory_order_acq_rel,
+                                           std::memory_order_acquire);
+}
+
 LuaNumericResult ReadLuaNumericPayload(const LuaAdapter& adapter, void* state, int index,
                                        std::uint16_t port, std::uint16_t opcode,
                                        CustomFrameOpV2& output)

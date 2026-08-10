@@ -117,9 +117,9 @@ namespace isaac_sync::v2::runtime
     std::array<LuaManifestEntry, kManifestCapacity> g_manifest{};
     std::uint32_t g_manifest_count = 0;
     Hash256 g_manifest_hash{};
-    volatile LONG g_manifest_frozen = 0;
+    Hash256 g_pending_manifest_hash{};
+    ManifestStartGate g_manifest_start{};
     ManifestInvalidLatch g_manifest_invalid{};
-    volatile LONG g_start_requested = 0;
     volatile LONG g_lua_cleanup_pending = 0;
     volatile LONG g_lua_cleanup_complete = 0;
     volatile LONG g_manifest_reset_pending = 0;
@@ -458,10 +458,12 @@ namespace isaac_sync::v2::runtime
         g_shared->local_slot = g_local_slot;
         g_shared->coordinator_slot = 0;
         g_shared->frozen_slot_mask = g_roster.frozen_slot_mask;
-        SetCompatibility(CompatibilityState::Ready, ErrorCode::None,
-                         InterlockedCompareExchange(&g_start_requested, 0, 0)
-                             ? "Steam group Ready；等待正式 session"
-                             : "DORMANT：Steam group Ready；等待 Lua Start");
+        const char *ready_detail = !g_manifest_start.StartRequested()
+                                       ? "DORMANT：Steam group Ready；等待 Lua Start"
+                                   : !g_manifest_start.Frozen()
+                                       ? "Steam group Ready；等待 Lua callback 冻结 manifest"
+                                       : "Steam group Ready；等待正式 session";
+        SetCompatibility(CompatibilityState::Ready, ErrorCode::None, ready_detail);
         if (roster_changed)
         {
             char mapping[128]{};
@@ -1356,7 +1358,7 @@ namespace isaac_sync::v2::runtime
         g_test_delay_until_ms = 0;
         if (manifest_mode == ManifestResetMode::Clear)
         {
-            InterlockedExchange(&g_start_requested, 0);
+            g_manifest_start.CancelStartRequest();
             InterlockedExchange(&g_manifest_reset_pending, 1);
         }
         else
@@ -1483,12 +1485,12 @@ namespace isaac_sync::v2::runtime
         }
         g_manifest_count = 0;
         g_manifest_hash.fill(0);
-        InterlockedExchange(&g_manifest_frozen, 0);
+        g_pending_manifest_hash.fill(0);
+        g_manifest_start.Reset();
         const bool clear_collision_error =
             g_manifest_invalid.Clear() && g_shared &&
             InterlockedCompareExchange(&g_shared->error_code, 0, 0) ==
                 static_cast<LONG>(ErrorCode::ManifestDerivedPortCollision);
-        InterlockedExchange(&g_start_requested, 0);
         if (g_shared)
         {
             if (clear_collision_error)
@@ -1608,7 +1610,7 @@ namespace isaac_sync::v2::runtime
         {
             return LuaError(state, "Isaac.Sync.Register must run on the bound main Lua state");
         }
-        if (InterlockedCompareExchange(&g_manifest_frozen, 0, 0))
+        if (!g_manifest_start.CanRegister())
         {
             return LuaError(state, "manifest frozen");
         }
@@ -1650,6 +1652,16 @@ namespace isaac_sync::v2::runtime
         case ManifestRegistrationCheck::Available:
             break;
         }
+        Hash256 candidate_hash{};
+        if (g_manifest_start.StartRequested())
+        {
+            std::vector<ManifestEntry> candidate_entries = existing;
+            candidate_entries.push_back(
+                {candidate, static_cast<std::uint32_t>(version), port});
+            std::string hash_error;
+            if (!ComputeManifestHash(candidate_entries, candidate_hash, hash_error))
+                return LuaError(state, hash_error.c_str());
+        }
         auto &entry = g_manifest[g_manifest_count];
         std::memcpy(entry.sync_id, sync_id, id_length);
         entry.sync_id[id_length] = 0;
@@ -1659,6 +1671,8 @@ namespace isaac_sync::v2::runtime
         g_lua_pushvalue(state, 3);
         entry.handler_ref = g_lua_ref(state, kLuaRegistryIndex);
         ++g_manifest_count;
+        if (g_manifest_start.StartRequested())
+            g_pending_manifest_hash = candidate_hash;
         if (g_shared)
             g_shared->manifest_count = g_manifest_count;
         g_lua_pushinteger(state, port);
@@ -1675,7 +1689,7 @@ namespace isaac_sync::v2::runtime
             return LuaError(state, "Start takes no arguments");
         if (g_manifest_invalid.IsInvalid())
             return LuaError(state, "manifest has derived port collision");
-        if (InterlockedCompareExchange(&g_manifest_frozen, 0, 0))
+        if (g_manifest_start.Frozen() || g_manifest_start.StartRequested())
         {
             g_lua_pushboolean(state, 1);
             return 1;
@@ -1686,25 +1700,45 @@ namespace isaac_sync::v2::runtime
         entries.reserve(g_manifest_count);
         for (std::uint32_t index = 0; index < g_manifest_count; ++index)
         {
-            entries.push_back({g_manifest[index].sync_id, g_manifest[index].version,
-                               g_manifest[index].port});
+            entries.push_back({std::string(g_manifest[index].sync_id,
+                                           g_manifest[index].sync_id_length),
+                               g_manifest[index].version, g_manifest[index].port});
         }
         std::string error;
-        if (!ComputeManifestHash(entries, g_manifest_hash, error))
+        if (!ComputeManifestHash(entries, g_pending_manifest_hash, error))
         {
             return LuaError(state, error.c_str());
         }
-        InterlockedExchange(&g_manifest_frozen, 1);
-        InterlockedExchange(&g_start_requested, 1);
+        if (g_manifest_start.RequestStart(g_manifest_count) !=
+            ManifestStartRequestResult::Requested)
+        {
+            return LuaError(state, "manifest start state changed unexpectedly");
+        }
+        if (g_shared)
+        {
+            InterlockedOr(&g_shared->flags, IpcFlagStartRequested);
+        }
+        g_lua_pushboolean(state, 1);
+        return 1;
+    }
+
+    void FreezeManifestAfterLuaCallback(void *state, int callback_status)
+    {
+        if (callback_status != 0 || state != g_lua_state ||
+            g_manifest_invalid.IsInvalid() || g_manifest_count == 0 ||
+            !g_manifest_start.TryFreezeAfterCallback(true))
+        {
+            return;
+        }
+        g_manifest_hash = g_pending_manifest_hash;
         if (g_shared)
         {
             std::memcpy(g_shared->manifest_hash, g_manifest_hash.data(), g_manifest_hash.size());
-            InterlockedOr(&g_shared->flags, IpcFlagManifestFrozen | IpcFlagStartRequested);
+            InterlockedOr(&g_shared->flags,
+                          IpcFlagManifestFrozen | IpcFlagStartRequested);
         }
         PublishEvent(IpcEventType::LuaManifestFrozen,
-                     "manifest 已冻结；等待兼容 Steam group 后启动");
-        g_lua_pushboolean(state, 1);
-        return 1;
+                     "manifest 已在完整 Lua callback 后冻结；等待兼容 Steam group");
     }
 
     int __cdecl LuaIsActive(void *state)
@@ -1795,7 +1829,7 @@ namespace isaac_sync::v2::runtime
         }
         const auto runtime = static_cast<RuntimeState>(
             InterlockedCompareExchange(&g_shared->runtime_state, 0, 0));
-        if (!InterlockedCompareExchange(&g_manifest_frozen, 0, 0) ||
+        if (!g_manifest_start.Frozen() ||
             runtime != RuntimeState::Active || !g_session)
         {
             return RejectLuaSend(state, ErrorCode::LuaSendInactive, "sync inactive");
@@ -1879,8 +1913,9 @@ namespace isaac_sync::v2::runtime
     {
         void *const return_address = _ReturnAddress();
         EnterHook();
+        const bool main_lua_call = IsMainLuaCall(return_address);
         if (InterlockedCompareExchange(&g_unloading, 0, 0) == 0 &&
-            IsMainLuaCall(return_address))
+            main_lua_call)
         {
             if (InterlockedCompareExchange(&g_lua_cleanup_pending, 0, 0) != 0 &&
                 state == g_lua_state)
@@ -1935,6 +1970,11 @@ namespace isaac_sync::v2::runtime
             }
         }
         const int result = g_lua_pcallk(state, nargs, nresults, errfunc, context, continuation);
+        if (main_lua_call &&
+            InterlockedCompareExchange(&g_unloading, 0, 0) == 0)
+        {
+            FreezeManifestAfterLuaCallback(state, result);
+        }
         LeaveHook();
         return result;
     }
@@ -2173,8 +2213,7 @@ namespace isaac_sync::v2::runtime
             }
             g_last_observed_frame = frame;
             if (!g_session && compatible &&
-                InterlockedCompareExchange(&g_start_requested, 0, 0) != 0 &&
-                InterlockedCompareExchange(&g_manifest_frozen, 0, 0) != 0)
+                g_manifest_start.StartRequested() && g_manifest_start.Frozen())
             {
                 StartSession(self, frame, now_ms);
             }

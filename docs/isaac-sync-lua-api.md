@@ -297,6 +297,8 @@ M6 将从 `syncId` 原始 UTF-8 字节派生非零 `uint16` port；Mod 不再传
 
 M6 中 `Send` 仍要求 port/opcode 为严格 Lua integer。payload 按 Lua 5.3 数值子类型编码：`1` 是 `Int32`，`1.0` 是 `Float64`。Float64 只接受有限值，NaN/Infinity 被拒绝，`-0.0` 会在发送前规范为 `+0.0`。handler 以同一签名收到相同的 Lua integer 或 float 子类型。
 
+M6 的 `Start()` 保持无参与幂等，但成功返回表示“Start 意图已接受”，不表示 manifest 已在该 C 调用内冻结。Native 会等包含首次 `Start` 的完整 simulation Lua callback 成功返回后再冻结，因此同一 callback sweep 中的多个独立 Mod 可以各自执行 `Register()` 和 `Start()`，无需共享 bootstrap。已进入后续 callback 才尝试的动态注册不在此保证内；真正冻结后仍返回 `manifest frozen`。
+
 `GetPlayerIndexForSlot` 在 M6 中保持 M5-fixed 的参数、返回值与生命周期契约。M6 roster/handshake 继续覆盖冻结玩家顺序，因此 Mod 不得把 sender slot 直接当作 `Isaac.GetPlayer` 索引。
 
 M6 不支持 Float32、NaN、Infinity、保留负零、字符串/table/blob payload、多条同 frame operation 或 RPC。详细的 wire、ABI、JSONL 和测试契约见 [M6 设计](custom-sync-v2-m6-design.md)。
@@ -304,7 +306,7 @@ M6 不支持 Float32、NaN、Infinity、保留负零、字符串/table/blob payl
 ## 确定性编程清单
 
 - 把 `syncId`、version、opcode 和派生 port 规则当作联机协议的一部分；M5-fixed 的手工 port 在迁移 M6 后删除，修改协议字段时必须让所有 endpoint 同步更新。
-- 所有端启用相同 Mod 集和相同版本，并确保全部 `Register` 都在 `Start` 前完成；注册顺序可以不同，但不能让条件分支改变最终 manifest。
+- 所有端启用相同 Mod 集和相同版本。M5/M5-fixed 仍要求全部 `Register` 在 `Start` 前完成；M6 允许同一 simulation callback sweep 中的后续 Mod 在 Start 意图接受后继续注册。注册顺序可以不同，但不能让条件分支改变最终 manifest。
 - `Send` 是未来帧提交，不是即时远程调用；不要依赖 handler 的返回值。
 - `senderSlot` 是 canonical Steam sender slot，不是玩家索引；对玩家执行行为前必须通过本 session 的 `GetPlayerIndexForSlot` 映射。
 - 只缓存当前 ACTIVE session 的整数映射，不跨 session 复用 player index 或 `EntityPlayer` 引用。

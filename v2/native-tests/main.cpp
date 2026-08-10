@@ -445,6 +445,52 @@ void TestLuaNumericAdapter() {
           runtime::LuaNumericResult::NotNumber);
 }
 
+void TestManifestStartGate() {
+    runtime::ManifestStartGate gate;
+    CHECK(gate.CanRegister());
+    CHECK(!gate.StartRequested() && !gate.Frozen());
+    CHECK(gate.RequestStart(0) ==
+          runtime::ManifestStartRequestResult::EmptyManifest);
+    CHECK(!gate.StartRequested());
+
+    std::string error;
+    std::uint16_t alpha_port = 0;
+    std::uint16_t beta_port = 0;
+    CHECK(DerivePort("com.example.alpha", alpha_port, error));
+    CHECK(DerivePort("com.example.beta", beta_port, error));
+    std::vector<ManifestEntry> entries{{"com.example.alpha", 1, alpha_port}};
+    Hash256 first_hash{};
+    CHECK(ComputeManifestHash(entries, first_hash, error));
+
+    CHECK(gate.RequestStart(entries.size()) ==
+          runtime::ManifestStartRequestResult::Requested);
+    CHECK(gate.StartRequested() && !gate.Frozen() && gate.CanRegister());
+    CHECK(gate.RequestStart(entries.size()) ==
+          runtime::ManifestStartRequestResult::AlreadyRequested);
+
+    // A later Mod in the same Lua callback can extend the pending manifest.
+    entries.push_back({"com.example.beta", 2, beta_port});
+    Hash256 combined_hash{};
+    CHECK(ComputeManifestHash(entries, combined_hash, error));
+    CHECK(combined_hash != first_hash);
+
+    // A failed callback keeps registration open.  The next successful boundary
+    // freezes exactly once and rejects all later registrations.
+    CHECK(!gate.TryFreezeAfterCallback(false));
+    CHECK(gate.CanRegister() && !gate.Frozen());
+    CHECK(gate.TryFreezeAfterCallback(true));
+    CHECK(gate.Frozen() && !gate.CanRegister());
+    CHECK(!gate.TryFreezeAfterCallback(true));
+    CHECK(gate.RequestStart(entries.size()) ==
+          runtime::ManifestStartRequestResult::AlreadyFrozen);
+
+    gate.Reset();
+    CHECK(gate.CanRegister() && !gate.StartRequested() && !gate.Frozen());
+    CHECK(gate.RequestStart(1) == runtime::ManifestStartRequestResult::Requested);
+    gate.CancelStartRequest();
+    CHECK(!gate.StartRequested() && gate.CanRegister() && !gate.Frozen());
+}
+
 void TestHashesManifestRosterAndTokens() {
     static constexpr char crc_text[] = "123456789";
     CHECK(Crc32(crc_text, sizeof(crc_text) - 1) == 0xCBF43926u);
@@ -964,6 +1010,7 @@ void TestIpcV5Contract() {
 int main() {
     TestPublicationAndRuntimeModules();
     TestLuaNumericAdapter();
+    TestManifestStartGate();
     TestHashesManifestRosterAndTokens();
     TestProtocolV5AndLegacyGoldenVectors();
     TestTypedPayloadCanonicalizationAndDecoder();

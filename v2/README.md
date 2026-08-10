@@ -41,6 +41,8 @@ Isaac.Sync.Send(port, opcode, payload)          -- targetFrame | nil, error
 
 `Register` 从严格 UTF-8 `syncId` 派生非零 port；不同 ID 的派生碰撞使 manifest 粘性失效。`Send` 根据 Lua 数值子类型编码：Lua integer 只能在 int32 范围内，Lua float 必须有限；本地负零规范为正零，NaN/Infinity 被拒绝且不占 target、不推进 sequence。
 
+`Start` 保持无参与幂等，但第一次成功调用只记录 Start 意图，不在 Mod 回调中立即冻结 manifest。Native 会在包含该调用的完整 simulation Lua callback 成功返回后统一冻结；同一 callback sweep 中后执行的其它 Mod 仍可以 `Register`，并自动进入最终 canonical manifest。callback 返回错误时保持收集状态，等待下一次成功边界。manifest 真正冻结后的晚到注册仍返回 `manifest frozen`。
+
 测试 Mod 位于 `v2/test-mod/isaac-sync-v2-m6-typed-payload-smoke`。它验证派生 port `57458`、M5-fixed 玩家映射、integer/float 子类型、连续 ordinal，以及三次非法浮点发送不会污染后续合法发送。只有在 ABI 5 注入器同步完成后，才能把该 Mod 用于真实联机会话。
 
 ## 隔离与后续验收
