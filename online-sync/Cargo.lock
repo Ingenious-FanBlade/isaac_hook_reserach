@@ -2484,7 +2484,7 @@ dependencies = [
 
 [[package]]
 name = "issac-online-sync"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2500,7 +2500,7 @@ dependencies = [
 
 [[package]]
 name = "issac-online-sync-core"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "serde",
@@ -2512,7 +2512,7 @@ dependencies = [
 
 [[package]]
 name = "issac-online-sync-helper"
-version = "1.0.0"
+version = "1.0.2"
 dependencies = [
  "issac-online-sync-core",
  "serde_json",

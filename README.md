@@ -1,8 +1,8 @@
-# Isaac Sync 1.0.0
+# Isaac Sync 1.0.2
 
 Isaac Sync 为《以撒的结合：忏悔》提供确定性的 2–4 人自定义同步操作。正式版包含 Win32 Native DLL、Rust/GPUI 自动注入器、x86 Helper、JSONL group analyzer、Native.Tests 和两个示例 Mod。
 
-产品版本由根目录 [VERSION](VERSION) 统一声明。当前版本为 `1.0.0`，后续迭代使用语义化版本，不再使用里程碑编号。
+产品版本由根目录 [VERSION](VERSION) 统一声明。当前版本为 `1.0.2`，后续迭代使用语义化版本，不再使用里程碑编号。
 
 ## 工程结构
 
@@ -18,13 +18,13 @@ Isaac Sync 为《以撒的结合：忏悔》提供确定性的 2–4 人自定�
 
 ```powershell
 & msbuild.exe .\IsaacSync.sln /restore /m /p:Configuration=Debug /p:Platform=Win32
-& .\out\1.0.0\Debug\IsaacSync.Native.Tests.exe
-& .\out\1.0.0\Debug\IssacOnlineSync.exe --self-test
+& .\out\1.0.2\Debug\IsaacSync.Native.Tests.exe
+& .\out\1.0.2\Debug\IssacOnlineSync.exe --self-test
 & .\online-sync\tests\run-win32-fixtures.ps1 -Configuration Debug
 
 & msbuild.exe .\IsaacSync.sln /restore /m /p:Configuration=Release /p:Platform=Win32
-& .\out\1.0.0\Release\IsaacSync.Native.Tests.exe
-& .\out\1.0.0\Release\IssacOnlineSync.exe --self-test
+& .\out\1.0.2\Release\IsaacSync.Native.Tests.exe
+& .\out\1.0.2\Release\IssacOnlineSync.exe --self-test
 ```
 
 Rust 门禁：
@@ -41,10 +41,10 @@ cargo test --locked -p issac-online-sync-helper --target i686-pc-windows-msvc
 离线 desync 分析：
 
 ```powershell
-& .\out\1.0.0\Release\IssacOnlineSync.exe `
+& .\out\1.0.2\Release\IssacOnlineSync.exe `
   --analyze-desync "<online_logs\desyncs\事件目录>"
 
-& .\out\1.0.0\Release\IssacOnlineSync.exe `
+& .\out\1.0.2\Release\IssacOnlineSync.exe `
   --analyze-desync-root "<online_logs\desyncs>" `
   --format json
 ```
@@ -52,11 +52,11 @@ cargo test --locked -p issac-online-sync-helper --target i686-pc-windows-msvc
 限定 session/frame 的严格 group 复核与 GoodTrip T0 双端 trace：
 
 ```powershell
-& .\out\1.0.0\Release\IssacOnlineSync.exe `
+& .\out\1.0.2\Release\IssacOnlineSync.exe `
   --analyze-group "<syncA.jsonl>" "<syncB.jsonl>" `
   --session <u64> --through-frame <u32>
 
-& .\out\1.0.0\Release\IssacOnlineSync.exe `
+& .\out\1.0.2\Release\IssacOnlineSync.exe `
   --analyze-goodtrip-trace "<syncA.jsonl>" "<gameA.log>" `
   "<syncB.jsonl>" "<gameB.log>" `
   --session <u64> --through-frame <u32>
@@ -66,7 +66,7 @@ cargo test --locked -p issac-online-sync-helper --target i686-pc-windows-msvc
 
 分析器读取游戏生成的 `desync_diff.txt`、framestate、游戏日志和 RNG 历史，并自动关联可执行文件旁 `logs` 目录中的 Isaac Sync JSONL。默认中文文本输出且隐藏用户名、Steam ID 与绝对路径；使用 `--format json` 获取 schema v1，只有显式传入 `--include-identifiers` 才保留原始身份信息。`LOADED MOD` 仅列入加载清单，只有 `Running Lua Script` 才作为实际执行证据。
 
-正式交付目录为 `out/1.0.0/<Configuration>`，包含：
+正式交付目录为 `out/1.0.2/<Configuration>`，包含：
 
 - `IsaacSync.Native.dll`
 - `IsaacSync.Native.Tests.exe`
@@ -83,7 +83,7 @@ cargo test --locked -p issac-online-sync-helper --target i686-pc-windows-msvc
 
 ## Lua API
 
-1.0.0 暴露七项 API：
+1.0.2 暴露七项 API：
 
 ```lua
 Isaac.Sync.Register(syncId, version, handler)  -- port | nil, error
@@ -104,13 +104,13 @@ Isaac.Sync.Send(port, opcode, payload)          -- targetFrame | nil, error
 ## 正式身份
 
 - wire：protocol `5`，required capabilities `0b1111`，最大 packet `312` bytes。
-- IPC：`IS10`、ABI `5`、`Local\IsaacSync.1.0.0.<pid>`、mapping `1,967,200` bytes。
-- fingerprint：`IsaacSync-1.0.0`。
-- JSONL：`isaac-sync-1.0.0-<pid>-<timestamp>.jsonl`。
+- IPC：`IS10`、ABI `5`、`Local\IsaacSync.1.0.2.<pid>`、mapping `1,967,200` bytes。
+- fingerprint：`IsaacSync-1.0.2`。
+- JSONL：`isaac-sync-1.0.2-<pid>-<timestamp>.jsonl`。
 - operation：`CustomFrameOpV2` 16 bytes；None 只允许全零 no-op，Int32 高 32 位为零，Float64 只允许规范有限值和正零。
-- output：`out/1.0.0`。
+- output：`out/1.0.2`。
 
-所有 endpoint 必须部署字节相同的 1.0.0 DLL、注入器、Helper 和 Mod。产品身份不同、protocol 不为 5、IPC ABI 不为 5、manifest/roster/capability 不一致时均 fail closed。
+所有 endpoint 必须部署字节相同的 1.0.2 DLL、注入器、Helper 和 Mod。产品身份不同、protocol 不为 5、IPC ABI 不为 5、manifest/roster/capability 不一致时均 fail closed。
 
 ## 文档
 

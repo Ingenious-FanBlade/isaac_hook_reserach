@@ -26,7 +26,7 @@ void CloseMapping() {
 
 bool PublishMapping() {
     wchar_t name[96]{};
-    if (swprintf_s(name, L"Local\\IsaacSync.1.0.0.%lu", GetCurrentProcessId()) < 0) {
+    if (swprintf_s(name, L"Local\\IsaacSync.1.0.2.%lu", GetCurrentProcessId()) < 0) {
         return false;
     }
     g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kSharedSize, name);

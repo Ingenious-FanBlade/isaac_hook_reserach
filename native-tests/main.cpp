@@ -1107,7 +1107,7 @@ void TestIpcV5Contract() {
           event.payload_bits == 0);
     wchar_t mapping[64]{};
     BuildIpcMappingName(1234, mapping);
-    CHECK(std::wstring(mapping) == L"Local\\IsaacSync.1.0.0.1234");
+    CHECK(std::wstring(mapping) == L"Local\\IsaacSync.1.0.2.1234");
 }
 
 } // namespace
@@ -1127,7 +1127,7 @@ int main() {
     TestGroupMismatchEarlyRecordAndFanoutRetry();
     TestMeshTransportAndTombstone();
     TestIpcV5Contract();
-    std::cout << "Isaac Sync 1.0.0 native tests passed\n"
+    std::cout << "Isaac Sync 1.0.2 native tests passed\n"
               << "  protocol=" << kProtocolVersion << ", maxPeers=" << kMaximumPeerCount << "\n"
               << "  SidecarHeaderV1=" << sizeof(SidecarHeaderV1) << " bytes\n"
               << "  CustomFrameOpV2=" << sizeof(CustomFrameOpV2) << " bytes\n"

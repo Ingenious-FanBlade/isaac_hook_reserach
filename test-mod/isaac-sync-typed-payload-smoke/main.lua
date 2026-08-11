@@ -1,4 +1,4 @@
-local mod = RegisterMod("Isaac Sync 1.0.0 Typed Payload Smoke", 1)
+local mod = RegisterMod("Isaac Sync 1.0.2 Typed Payload Smoke", 1)
 
 local SYNC_ID = "dev.isaacsync.typed-payload-smoke"
 local EXPECTED_PORT = 43000
@@ -18,7 +18,7 @@ local unavailableChecked = false
 
 local function fail(message)
     failed = true
-    local text = "[IsaacSync/1.0.0] " .. tostring(message)
+    local text = "[IsaacSync/1.0.2] " .. tostring(message)
     Isaac.DebugString(text)
     error(text)
 end
@@ -108,7 +108,7 @@ local function handler(senderSlot, opcode, payload, frame)
         end
         integerHandled[senderSlot] = integerHandled[senderSlot] + 1
         if integerHandled[senderSlot] % 100 == 0 then
-            Isaac.DebugString("[IsaacSync/1.0.0] slot " .. senderSlot ..
+            Isaac.DebugString("[IsaacSync/1.0.2] slot " .. senderSlot ..
                 " / player " .. playerIndexBySlot[senderSlot] .. " dispatched " ..
                 integerHandled[senderSlot] .. " Int32 operations through frame " .. frame)
         end
@@ -118,7 +118,7 @@ local function handler(senderSlot, opcode, payload, frame)
         end
         floatHandled[senderSlot] = floatHandled[senderSlot] + 1
         if floatHandled[senderSlot] % 100 == 0 then
-            Isaac.DebugString("[IsaacSync/1.0.0] slot " .. senderSlot ..
+            Isaac.DebugString("[IsaacSync/1.0.2] slot " .. senderSlot ..
                 " / player " .. playerIndexBySlot[senderSlot] .. " dispatched " ..
                 floatHandled[senderSlot] .. " Float64 operations through frame " .. frame)
         end
@@ -167,7 +167,7 @@ function mod:PostUpdate()
         local started, startError = sync.Start()
         if not started then fail(startError or "Start failed") end
         registered = true
-        Isaac.DebugString("[IsaacSync/1.0.0] Register returned derived port " .. port ..
+        Isaac.DebugString("[IsaacSync/1.0.2] Register returned derived port " .. port ..
             "; Start requested")
         return
     end

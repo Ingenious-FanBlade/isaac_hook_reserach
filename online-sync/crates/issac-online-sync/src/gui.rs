@@ -362,7 +362,7 @@ fn render_empty_state() -> Div {
                         .mt_2()
                         .text_sm()
                         .text_color(rgb(MUTED))
-                        .child("启动游戏后自动注入 1.0.0 Native DLL，并记录 typed JSONL。"),
+                        .child("启动游戏后自动注入 1.0.2 Native DLL，并记录 typed JSONL。"),
                 ),
         )
 }
@@ -596,7 +596,7 @@ fn metric(label: &'static str, value: String) -> Div {
 
 fn render_snapshot_panel(snapshot: Option<&IpcSnapshot>) -> Div {
     let text = snapshot.map_or_else(
-        || "尚无 snapshot。连接 1.0.0 IPC 后显示完整字段。".to_owned(),
+        || "尚无 snapshot。连接 1.0.2 IPC 后显示完整字段。".to_owned(),
         |snapshot| format!("{snapshot:#?}"),
     );
     panel("SNAPSHOT", "ABI 5 shared state").child(

@@ -1,30 +1,30 @@
-# Isaac Sync 1.0.0 正式同步设计
+# Isaac Sync 1.0.2 正式同步设计
 
 ## 文档状态
 
-本文是 Isaac Sync 1.0.0 的权威产品契约，覆盖 Native、wire protocol、Lua API、IPC、`IssacOnlineSync`、日志和验收规则。实现与本文冲突时，以当前代码中的 fail-closed 安全边界和本文列出的固定常量为准。
+本文是 Isaac Sync 1.0.2 的权威产品契约，覆盖 Native、wire protocol、Lua API、IPC、`IssacOnlineSync`、日志和验收规则。实现与本文冲突时，以当前代码中的 fail-closed 安全边界和本文列出的固定常量为准。
 
-1.0.0 的功能基线是：Steam 2–4 peer full mesh、确定性 frame operation、`Int32`/`Float64` typed payload、由 `syncId` 派生的 port、冻结玩家映射、IPC ABI 5 和 group analyzer。
+1.0.2 的功能基线是：Steam 2–4 peer full mesh、确定性 frame operation、`Int32`/`Float64` typed payload、由 `syncId` 派生的 port、冻结玩家映射、IPC ABI 5 和 group analyzer。
 
 ## 支持矩阵与正式身份
 
-| 项目 | 1.0.0 契约 |
+| 项目 | 1.0.2 契约 |
 | --- | --- |
-| 产品版本 | 根目录 `VERSION`，值为 `1.0.0` |
+| 产品版本 | 根目录 `VERSION`，值为 `1.0.2` |
 | Native | `IsaacSync.Native.dll`，Win32/x86 |
 | 注入器 | `IssacOnlineSync.exe`，x86_64 |
 | Helper | `IssacOnlineSync.Helper.x86.exe`，i686 |
-| 输出 | `out/1.0.0/<Configuration>` |
+| 输出 | `out/1.0.2/<Configuration>` |
 | 网络后端 | backend `2` / `SteamNetworking006` |
 | topology | 2–4 peer full mesh；slot 0 只协调握手，不中继 frame batch |
 | wire | magic `ISCS`，protocol `5`，channel `0xFD` |
-| IPC | magic `IS10`，ABI `5`，`Local\\IsaacSync.1.0.0.<pid>` |
-| 日志 | `isaac-sync-1.0.0-<pid>-<timestamp>.jsonl` |
+| IPC | magic `IS10`，ABI `5`，`Local\\IsaacSync.1.0.2.<pid>` |
+| 日志 | `isaac-sync-1.0.2-<pid>-<timestamp>.jsonl` |
 | Lua | `Isaac.Sync` 七项 API |
 
-构建 fingerprint 纳入产品标识 `IsaacSync-1.0.0`、protocol、IPC ABI、channel、operation 大小、payload kind mask、最大 packet、最大 peer 数、topology、capability mask、Hook RVA 与目标镜像 `.text`。任何 endpoint 的 fingerprint、manifest、roster 或 capability 不一致都必须在 ACTIVE 前失败。
+构建 fingerprint 纳入产品标识 `IsaacSync-1.0.2`、protocol、IPC ABI、channel、operation 大小、payload kind mask、最大 packet、最大 peer 数、topology、capability mask、Hook RVA 与目标镜像 `.text`。任何 endpoint 的 fingerprint、manifest、roster 或 capability 不一致都必须在 ACTIVE 前失败。
 
-1.0.0 不与任何预发布产品身份协商或降级。protocol 1–4 的 golden vectors只用于验证生产 decoder 能稳定拒绝旧 packet。
+1.0.2 不与任何预发布产品身份协商或降级。protocol 1–4 的 golden vectors只用于验证生产 decoder 能稳定拒绝旧 packet。
 
 ## 传输、roster 与 Hook 时序
 
@@ -35,7 +35,7 @@
 - 每条有向 peer 链路独立维护 sequence、ACK/重试和 session tombstone。迟到的旧 session packet 只能丢弃，不能重新激活会话。
 - sidecar 接收和确定性分发发生在 `RVA 0x5110AB` 原调用之前：原版 frame 输入已应用、ready gate 已通过、`onlineFrame` 尚未递增。Lua 和游戏对象只允许在主线程访问。
 
-Steam 虚表、关键 callsite、目标镜像或 Lua export 不匹配时不安装半套 Hook。第三方 Hook 链、EOS backend、多本地玩家和动态 roster 不属于 1.0.0 支持范围。
+Steam 虚表、关键 callsite、目标镜像或 Lua export 不匹配时不安装半套 Hook。第三方 Hook 链、EOS backend、多本地玩家和动态 roster 不属于 1.0.2 支持范围。
 
 ## `syncId`、派生 port 与 manifest
 
@@ -94,9 +94,9 @@ NaN、Infinity、非规范负零、未知 kind 和不规范高位必须在入队
 
 正式 hash domain 固定为：
 
-- `IsaacSync/1.0.0/handshake-v5`
-- `IsaacSync/1.0.0/roster-v5`
-- `IsaacSync/1.0.0/peer-token`
+- `IsaacSync/1.0.2/handshake-v5`
+- `IsaacSync/1.0.2/roster-v5`
+- `IsaacSync/1.0.2/peer-token`
 
 握手覆盖 session、排序 Steam roster、玩家顺序映射、build hash、manifest hash、activation frame、lead frames、batch 上限、capability、peer 上限和 topology。
 
@@ -133,7 +133,7 @@ target = max(onlineFrame + leadFrames, nextUnsealedFrame, queueCursor)
 ```text
 magic          = 0x30315349  // "IS10"
 abi            = 5
-mappingPrefix  = "Local\\IsaacSync.1.0.0."
+mappingPrefix  = "Local\\IsaacSync.1.0.2."
 mappingSize    = 1,967,200
 eventOffset    = 1,120
 eventSize      = 240
@@ -159,10 +159,10 @@ typed smoke 每个 session 首次 ACTIVE 时故意发送 NaN、正 Infinity 和�
 ## 构建、测试与发布门禁
 
 - 根 `VERSION`、Cargo workspace package version、MSBuild 输出和运行时产品身份必须一致。
-- Debug/Release Win32 solution 构建只能写入 `out/1.0.0`。
+- Debug/Release Win32 solution 构建只能写入 `out/1.0.2`。
 - Native.Tests 覆盖 protocol 1–4 拒绝、protocol 5 golden vectors、typed payload、manifest/port、2/3/4 endpoint、frame queue、session 和 IPC ABI。
 - Rust 执行 fmt、x64/i686 clippy、core/main/helper tests、`--self-test` 和 Win32 fixture。
 - fixture 必须验证真实 LoadLibrary/unload、`IS10` mapping、typed event、异构 mapping 隔离和多 host 清理。
 - 发布前在真实 Steam 2/3/4 peer 上运行相同 Release DLL、注入器、Helper 和 smoke Mod，覆盖延迟、成员退出、新局重建和完整 group analyzer。
 
-不在 1.0.0 范围内：EOS、动态 roster、单 peer 多本地玩家、RPC、字符串/table/blob payload、同 sender/frame 多 operation、热升级或跨产品身份协商。
+不在 1.0.2 范围内：EOS、动态 roster、单 peer 多本地玩家、RPC、字符串/table/blob payload、同 sender/frame 多 operation、热升级或跨产品身份协商。

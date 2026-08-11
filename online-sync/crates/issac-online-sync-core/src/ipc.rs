@@ -812,7 +812,7 @@ mod tests {
         assert_eq!(IpcLayout::EVENT_OFFSET, 1_120);
         assert_eq!(IpcLayout::EVENT_SIZE, 240);
         assert_eq!(IpcLayout::EVENT_CAPACITY, 8_192);
-        assert_eq!(IpcLayout::MAPPING_PREFIX, r"Local\IsaacSync.1.0.0.");
+        assert_eq!(IpcLayout::MAPPING_PREFIX, r"Local\IsaacSync.1.0.2.");
         let pid = std::process::id().wrapping_add(50_000);
         let mapping = IpcMapping::create(pid).unwrap();
         let snapshot = mapping.read_snapshot().unwrap();
