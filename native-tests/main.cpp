@@ -935,7 +935,8 @@ void TestDispatcherForAllPeerCounts() {
         MockOriginalDispatch original;
         const auto result = ExecuteDeterministicDispatch(
             77, operations, count, invoker, original, nullptr, 9);
-        CHECK(result.error == ErrorCode::None && result.successful_invocations == count);
+        CHECK(result.error == ErrorCode::None && result.attempted_invocations == count &&
+              result.successful_invocations == count);
         CHECK(result.original_result == 10 && original.calls == 1);
         for (std::uint16_t slot = 0; slot < count; ++slot) CHECK(invoker.slots[slot] == slot);
     }
@@ -950,7 +951,18 @@ void TestDispatcherForAllPeerCounts() {
     const auto result = ExecuteDeterministicDispatch(
         80, operations, 3, invoker, original, nullptr, 0);
     CHECK(result.error == ErrorCode::DispatchLuaFailure);
+    CHECK(result.attempted_invocations == 2 && result.successful_invocations == 1);
     CHECK(invoker.slots.size() == 2 && original.calls == 1);
+
+    operations.fill({});
+    MockHandlerInvoker no_op_invoker;
+    MockOriginalDispatch no_op_original;
+    const auto no_op_result = ExecuteDeterministicDispatch(
+        81, operations, 3, no_op_invoker, no_op_original, nullptr, 4);
+    CHECK(no_op_result.error == ErrorCode::None &&
+          no_op_result.attempted_invocations == 0 &&
+          no_op_result.successful_invocations == 0);
+    CHECK(no_op_invoker.slots.empty() && no_op_original.calls == 1);
 }
 
 void TestGroupHandshakeAndCommittedTraffic() {
@@ -1089,6 +1101,7 @@ void TestIpcV5Contract() {
     static_assert(sizeof(SharedControlBlockV5) == 1967200);
     static_assert(static_cast<LONG>(ErrorCode::ManifestDerivedPortCollision) == 315);
     static_assert(static_cast<LONG>(ErrorCode::FramePayloadInvalid) == 316);
+    static_assert(static_cast<std::uint32_t>(IpcEventType::SyncOriginalDispatchCompleted) == 53);
     const IpcEventV5 event{};
     CHECK(event.payload_kind == 0 && event.reserved_typed_payload == 0 &&
           event.payload_bits == 0);

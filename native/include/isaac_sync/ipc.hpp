@@ -145,6 +145,7 @@ enum class IpcEventType : std::uint32_t {
     GroupActivationReady = 50,
     GroupActivationCommit = 51,
     GroupSessionEnded = 52,
+    SyncOriginalDispatchCompleted = 53,
 };
 
 enum class DispatchGuardState : LONG {

@@ -17,6 +17,7 @@ DispatchExecutionResult ExecuteDeterministicDispatch(
     for (std::uint32_t slot = 0; slot < peer_count; ++slot) {
         const auto& operation = operations[slot];
         if (IsNoOp(operation)) continue;
+        ++result.attempted_invocations;
         const HandlerInvokeResult invoke = operation.port == 0
             ? HandlerInvokeResult::UnknownPort : invoker.Invoke(slot, operation, frame);
         if (invoke == HandlerInvokeResult::Success) {

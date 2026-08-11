@@ -13,15 +13,55 @@ pub struct AnalyzeOutcome {
     pub peer_count: usize,
     pub paired_packets: usize,
     pub dispatched_operations: usize,
+    pub session_token: Option<u64>,
+    pub through_frame: Option<u32>,
 }
 
 impl std::fmt::Display for AnalyzeOutcome {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "PASS: {} 个 peer；{} 个有向发送包完成配对；{} 条非空操作完成全组 exactly-once dispatch。",
-            self.peer_count, self.paired_packets, self.dispatched_operations
-        )
+        if let (Some(session), Some(frame)) = (self.session_token, self.through_frame) {
+            write!(
+                formatter,
+                "PASS [session={session}, through-frame={frame}]: {} 个 peer；{} 个有向发送包完成配对；{} 条非空操作完成全组 exactly-once dispatch。",
+                self.peer_count, self.paired_packets, self.dispatched_operations
+            )
+        } else {
+            write!(
+                formatter,
+                "PASS: {} 个 peer；{} 个有向发送包完成配对；{} 条非空操作完成全组 exactly-once dispatch。",
+                self.peer_count, self.paired_packets, self.dispatched_operations
+            )
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GroupAnalyzeOptions {
+    pub session: Option<u64>,
+    pub through_frame: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AnalyzeScope {
+    session: u64,
+    through_frame: u32,
+}
+
+impl GroupAnalyzeOptions {
+    fn scope(self) -> Result<Option<AnalyzeScope>, AnalyzeError> {
+        match (self.session, self.through_frame) {
+            (None, None) => Ok(None),
+            (Some(session), Some(through_frame)) if session != 0 => Ok(Some(AnalyzeScope {
+                session,
+                through_frame,
+            })),
+            (Some(0), Some(_)) => Err(AnalyzeError::Input(
+                "--session 必须是非零十进制 u64。".into(),
+            )),
+            _ => Err(AnalyzeError::Input(
+                "--session 与 --through-frame 必须同时指定。".into(),
+            )),
+        }
     }
 }
 
@@ -98,12 +138,24 @@ struct ProbeRejection {
     line: usize,
 }
 
+#[derive(Clone)]
+struct FailureEvent {
+    session: u64,
+    event_type: u32,
+    state: u32,
+    error: NativeErrorCode,
+    online_frame: u32,
+    operation_frame: u32,
+    line: usize,
+}
+
 struct ParsedLog {
     path: PathBuf,
     rosters: Vec<RosterEvent>,
     packets: Vec<PacketEvent>,
     operations: Vec<OperationEvent>,
     probe_rejections: Vec<ProbeRejection>,
+    failures: Vec<FailureEvent>,
 }
 
 pub fn analyze_pair(first: &Path, second: &Path) -> Result<AnalyzeOutcome, AnalyzeError> {
@@ -111,6 +163,13 @@ pub fn analyze_pair(first: &Path, second: &Path) -> Result<AnalyzeOutcome, Analy
 }
 
 pub fn analyze_group(paths: &[PathBuf]) -> Result<AnalyzeOutcome, AnalyzeError> {
+    analyze_group_with_options(paths, GroupAnalyzeOptions::default())
+}
+
+pub fn analyze_group_with_options(
+    paths: &[PathBuf],
+    options: GroupAnalyzeOptions,
+) -> Result<AnalyzeOutcome, AnalyzeError> {
     if !(2..=4).contains(&paths.len()) {
         return Err(AnalyzeError::Input(
             "--analyze-group 需要 2–4 个日志文件。".into(),
@@ -132,21 +191,28 @@ pub fn analyze_group(paths: &[PathBuf]) -> Result<AnalyzeOutcome, AnalyzeError> 
         return Err(AnalyzeError::Input("日志路径必须互不相同。".into()));
     }
 
+    let scope = options.scope()?;
     let logs = full_paths
         .iter()
         .enumerate()
         .map(|(index, path)| parse(path, index))
         .collect::<Result<Vec<_>, _>>()?;
-    validate_group(&logs)?;
+    validate_group(&logs, scope)?;
     let paired_packets = logs
         .iter()
         .flat_map(|log| &log.packets)
+        .filter(|event| scope.is_none_or(|scope| event.key.session == scope.session))
         .filter(|event| event.sent)
         .count();
     let dispatched_operations = logs
         .iter()
         .flat_map(|log| &log.operations)
-        .filter(|event| event.event_type == 43)
+        .filter(|event| {
+            event.event_type == 43
+                && scope.is_none_or(|scope| {
+                    event.key.session == scope.session && event.key.frame <= scope.through_frame
+                })
+        })
         .map(|event| event.key)
         .collect::<BTreeSet<_>>()
         .len();
@@ -154,6 +220,8 @@ pub fn analyze_group(paths: &[PathBuf]) -> Result<AnalyzeOutcome, AnalyzeError> 
         peer_count: logs.len(),
         paired_packets,
         dispatched_operations,
+        session_token: scope.map(|scope| scope.session),
+        through_frame: scope.map(|scope| scope.through_frame),
     })
 }
 
@@ -161,15 +229,29 @@ fn acceptance(message: impl Into<String>) -> AnalyzeError {
     AnalyzeError::Acceptance(message.into())
 }
 
-fn validate_group(logs: &[ParsedLog]) -> Result<(), AnalyzeError> {
-    if logs.iter().any(|log| log.rosters.is_empty()) {
+fn validate_group(logs: &[ParsedLog], scope: Option<AnalyzeScope>) -> Result<(), AnalyzeError> {
+    if logs.iter().any(|log| {
+        scope.map_or_else(
+            || log.rosters.is_empty(),
+            |scope| {
+                !log.rosters
+                    .iter()
+                    .any(|roster| roster.session == scope.session)
+            },
+        )
+    }) {
         return Err(acceptance("每份日志都必须包含 GroupRosterFrozen。"));
     }
-    validate_probe_rejections(logs)?;
-    let sessions = logs
-        .iter()
-        .flat_map(|log| log.rosters.iter().map(|event| event.session))
-        .collect::<BTreeSet<_>>();
+    validate_failures(logs, scope)?;
+    validate_probe_rejections(logs, scope.map(|scope| scope.session))?;
+    let sessions = scope.map_or_else(
+        || {
+            logs.iter()
+                .flat_map(|log| log.rosters.iter().map(|event| event.session))
+                .collect::<BTreeSet<_>>()
+        },
+        |scope| BTreeSet::from([scope.session]),
+    );
     for session in sessions {
         let rosters = logs
             .iter()
@@ -214,12 +296,48 @@ fn validate_group(logs: &[ParsedLog]) -> Result<(), AnalyzeError> {
             )));
         }
         validate_packets(logs, &rosters, session)?;
-        validate_operations(logs, &rosters, session)?;
+        validate_operations(
+            logs,
+            &rosters,
+            session,
+            scope.map(|scope| scope.through_frame),
+        )?;
     }
     Ok(())
 }
 
-fn validate_probe_rejections(logs: &[ParsedLog]) -> Result<(), AnalyzeError> {
+fn validate_failures(logs: &[ParsedLog], scope: Option<AnalyzeScope>) -> Result<(), AnalyzeError> {
+    for log in logs {
+        if let Some(failure) = log.failures.iter().find(|failure| {
+            scope.is_none_or(|scope| {
+                if failure.session != scope.session {
+                    return false;
+                }
+                let frame = if failure.operation_frame != 0 && failure.operation_frame != u32::MAX {
+                    failure.operation_frame
+                } else {
+                    failure.online_frame
+                };
+                frame <= scope.through_frame
+            })
+        }) {
+            return Err(acceptance(format!(
+                "{}:{} 包含范围内 failure/rejection event（type={}, state={}, error={}）。",
+                log.path.display(),
+                failure.line,
+                failure.event_type,
+                failure.state,
+                failure.error.value()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_probe_rejections(
+    logs: &[ParsedLog],
+    selected_session: Option<u64>,
+) -> Result<(), AnalyzeError> {
     for log in logs {
         let roster_sessions = log
             .rosters
@@ -227,7 +345,11 @@ fn validate_probe_rejections(logs: &[ParsedLog]) -> Result<(), AnalyzeError> {
             .map(|event| event.session)
             .collect::<BTreeSet<_>>();
         let mut counts = BTreeMap::<u64, usize>::new();
-        for rejection in &log.probe_rejections {
+        for rejection in log
+            .probe_rejections
+            .iter()
+            .filter(|rejection| selected_session.is_none_or(|session| rejection.session == session))
+        {
             if rejection.file_index >= logs.len() || !roster_sessions.contains(&rejection.session) {
                 return Err(acceptance(format!(
                     "{}:{} 的 LuaSendArgument probe 不属于已冻结 session。",
@@ -318,11 +440,15 @@ fn validate_operations(
     logs: &[ParsedLog],
     rosters: &[RosterEvent],
     session: u64,
+    through_frame: Option<u32>,
 ) -> Result<(), AnalyzeError> {
     let events = logs
         .iter()
         .flat_map(|log| &log.operations)
-        .filter(|event| event.key.session == session)
+        .filter(|event| {
+            event.key.session == session
+                && through_frame.is_none_or(|frame| event.key.frame <= frame)
+        })
         .collect::<Vec<_>>();
     let keys = events
         .iter()
@@ -424,6 +550,7 @@ fn parse(path: &Path, file_index: usize) -> Result<ParsedLog, AnalyzeError> {
     let mut packets = Vec::new();
     let mut operations = Vec::new();
     let mut probe_rejections = Vec::new();
+    let mut failures = Vec::new();
     let mut previous_sequence = 0_i64;
     for (index, line) in BufReader::new(file).lines().enumerate() {
         let line_number = index + 1;
@@ -460,6 +587,7 @@ fn parse(path: &Path, file_index: usize) -> Result<ParsedLog, AnalyzeError> {
             ))
         })?;
         let session = u64_field(&root, "sessionToken", path, line_number)?;
+        let online_frame = u32_field(&root, "onlineFrame", path, line_number)?;
         let sender = u32_field(&root, "senderSlot", path, line_number)?;
         let recipient = u32_field(&root, "recipientSlot", path, line_number)?;
         let operation_frame = u32_field(&root, "operationFrame", path, line_number)?;
@@ -504,10 +632,15 @@ fn parse(path: &Path, file_index: usize) -> Result<ParsedLog, AnalyzeError> {
             )
             || matches!(event_type, 7 | 36 | 42 | 46)
         {
-            return Err(acceptance(format!(
-                "{}:{line_number} 包含 failure/rejection event。",
-                path.display()
-            )));
+            failures.push(FailureEvent {
+                session,
+                event_type,
+                state,
+                error,
+                online_frame,
+                operation_frame,
+                line: line_number,
+            });
         }
         if event_type == 47 {
             rosters.push(RosterEvent {
@@ -574,6 +707,7 @@ fn parse(path: &Path, file_index: usize) -> Result<ParsedLog, AnalyzeError> {
         packets,
         operations,
         probe_rejections,
+        failures,
     })
 }
 
@@ -838,6 +972,37 @@ mod tests {
         std::fs::write(path, format!("{output}\n")).unwrap();
     }
 
+    fn append_failure(path: &Path, session: u64, frame: u32) {
+        let input = std::fs::read_to_string(path).unwrap();
+        let mut values = input
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let mut failure = values.last().unwrap().clone();
+        let sequence = failure["sequence"].as_i64().unwrap() + 1;
+        failure["sequence"] = json!(sequence);
+        failure["qpc"] = json!(sequence * 10);
+        failure["eventType"] = json!(36);
+        failure["state"] = json!(RuntimeState::FailedFatal as u32);
+        failure["error"] = json!(NativeErrorCode::DispatchLuaFailure.value());
+        failure["onlineFrame"] = json!(frame);
+        failure["sessionToken"] = json!(session);
+        failure["operationFrame"] = json!(0);
+        failure["port"] = json!(0);
+        failure["opcode"] = json!(0);
+        failure["payloadKind"] = json!(0);
+        failure["payloadBits"] = json!("0000000000000000");
+        failure["payload"] = Value::Null;
+        failure["message"] = json!("synthetic failure");
+        values.push(failure);
+        let output = values
+            .into_iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(path, format!("{output}\n")).unwrap();
+    }
+
     #[test]
     fn passing_groups_and_pair_alias_are_accepted() {
         for peers in 2..=4 {
@@ -917,5 +1082,69 @@ mod tests {
             analyze_group(&paths),
             Err(AnalyzeError::Acceptance(_))
         ));
+    }
+
+    #[test]
+    fn scoped_analysis_keeps_strict_checks_inside_the_selected_window() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_passing_group(temp.path(), 2).unwrap();
+        mutate_first(
+            &paths[0],
+            |root| root["eventType"] == 43 && root["operationFrame"] == 201,
+            |root| root["eventType"] = json!(41),
+        );
+        append_failure(&paths[0], 0, 250);
+
+        let scoped = analyze_group_with_options(
+            &paths,
+            GroupAnalyzeOptions {
+                session: Some(9),
+                through_frame: Some(200),
+            },
+        )
+        .unwrap();
+        assert_eq!(scoped.session_token, Some(9));
+        assert_eq!(scoped.through_frame, Some(200));
+        assert_eq!(scoped.dispatched_operations, 2);
+        assert!(scoped.to_string().contains("session=9, through-frame=200"));
+        assert!(matches!(
+            analyze_group(&paths),
+            Err(AnalyzeError::Acceptance(_))
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_passing_group(temp.path(), 2).unwrap();
+        append_failure(&paths[0], 9, 199);
+        assert!(matches!(
+            analyze_group_with_options(
+                &paths,
+                GroupAnalyzeOptions {
+                    session: Some(9),
+                    through_frame: Some(200),
+                },
+            ),
+            Err(AnalyzeError::Acceptance(_))
+        ));
+    }
+
+    #[test]
+    fn scoped_options_require_a_nonzero_session_and_complete_pair() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_passing_group(temp.path(), 2).unwrap();
+        for options in [
+            GroupAnalyzeOptions {
+                session: Some(9),
+                through_frame: None,
+            },
+            GroupAnalyzeOptions {
+                session: Some(0),
+                through_frame: Some(200),
+            },
+        ] {
+            assert!(matches!(
+                analyze_group_with_options(&paths, options),
+                Err(AnalyzeError::Input(_))
+            ));
+        }
     }
 }

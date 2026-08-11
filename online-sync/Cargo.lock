@@ -2492,6 +2492,7 @@ dependencies = [
  "gpui_platform",
  "issac-online-sync-core",
  "raw-window-handle",
+ "serde",
  "serde_json",
  "tempfile",
  "windows 0.61.3",

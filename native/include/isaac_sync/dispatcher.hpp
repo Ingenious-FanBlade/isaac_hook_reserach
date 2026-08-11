@@ -34,6 +34,7 @@ public:
 struct DispatchExecutionResult {
     std::uint32_t original_result = 0;
     ErrorCode error = ErrorCode::None;
+    std::uint16_t attempted_invocations = 0;
     std::uint16_t successful_invocations = 0;
 };
 

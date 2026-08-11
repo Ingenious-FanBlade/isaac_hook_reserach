@@ -2080,6 +2080,23 @@ namespace isaac_sync::runtime
         }
     };
 
+    void PublishOriginalDispatchCompleted(std::uint32_t frame,
+                                          std::uint16_t successful_invocations)
+    {
+        IpcEventV5 *event = BeginEvent(IpcEventType::SyncOriginalDispatchCompleted);
+        if (!event)
+            return;
+        event->online_frame = frame;
+        event->session_token = SessionToken(g_session ? g_session->Session() : SessionId{});
+        event->count = successful_invocations;
+        event->operation_frame = frame;
+        event->sender_slot = UINT32_MAX;
+        event->recipient_slot = UINT32_MAX;
+        CopyText(event->message, sizeof(event->message),
+                 "original dispatch completed after custom operations");
+        CommitEvent(event);
+    }
+
     extern "C" std::uint32_t __fastcall DispatchHook(void *self, void *,
                                                      std::uint32_t argument)
     {
@@ -2136,6 +2153,8 @@ namespace isaac_sync::runtime
                     frame, operations, g_roster.peer_count, invoker, original, self, argument);
                 result = execution.original_result;
                 failure = execution.error;
+                if (execution.attempted_invocations != 0)
+                    PublishOriginalDispatchCompleted(frame, execution.successful_invocations);
             }
         }
         if (g_shared)

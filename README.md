@@ -38,6 +38,34 @@ cargo test --locked -p issac-online-sync-core -p issac-online-sync --target x86_
 cargo test --locked -p issac-online-sync-helper --target i686-pc-windows-msvc
 ```
 
+离线 desync 分析：
+
+```powershell
+& .\out\1.0.0\Release\IssacOnlineSync.exe `
+  --analyze-desync "<online_logs\desyncs\事件目录>"
+
+& .\out\1.0.0\Release\IssacOnlineSync.exe `
+  --analyze-desync-root "<online_logs\desyncs>" `
+  --format json
+```
+
+限定 session/frame 的严格 group 复核与 GoodTrip T0 双端 trace：
+
+```powershell
+& .\out\1.0.0\Release\IssacOnlineSync.exe `
+  --analyze-group "<syncA.jsonl>" "<syncB.jsonl>" `
+  --session <u64> --through-frame <u32>
+
+& .\out\1.0.0\Release\IssacOnlineSync.exe `
+  --analyze-goodtrip-trace "<syncA.jsonl>" "<gameA.log>" `
+  "<syncB.jsonl>" "<gameB.log>" `
+  --session <u64> --through-frame <u32>
+```
+
+`--analyze-group` 的范围模式仍检查整份 JSONL 的解析和 event sequence，只把指定 session 且不晚于目标帧的 operation 纳入 exactly-once 语义校验。GoodTrip trace 命令另外验证 Native event 53、Trace V2 计划哈希和双方 callback 阶段；返回码 0/1/2 分别表示匹配、诊断不一致、输入错误。
+
+分析器读取游戏生成的 `desync_diff.txt`、framestate、游戏日志和 RNG 历史，并自动关联可执行文件旁 `logs` 目录中的 Isaac Sync JSONL。默认中文文本输出且隐藏用户名、Steam ID 与绝对路径；使用 `--format json` 获取 schema v1，只有显式传入 `--include-identifiers` 才保留原始身份信息。`LOADED MOD` 仅列入加载清单，只有 `Running Lua Script` 才作为实际执行证据。
+
 正式交付目录为 `out/1.0.0/<Configuration>`，包含：
 
 - `IsaacSync.Native.dll`

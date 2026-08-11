@@ -152,6 +152,24 @@ Native mapping 的所有权属于目标进程内 DLL；注入器只打开和读�
 
 `--analyze-pair` 保留为双端快捷入口，内部执行同一组分析规则。
 
+`--analyze-group` 可追加 `--session <u64> --through-frame <u32>`。范围模式仍解析整份 JSONL 并检查文件内 event sequence；roster、packet、failure 和 operation 只解释指定 session，且 operation exactly-once key 只纳入 `operationFrame <= through-frame`。范围内 failure 保持硬失败，范围外未 sealed operation 或 sessionToken=0 lifecycle failure 不得污染目标窗口。输出必须回显范围。
+
+T0 调查构建新增 `SyncOriginalDispatchCompleted = 53`：当前 frame 至少尝试一个非 NoOp operation 时，在原版 dispatch 返回后发布，`onlineFrame/operationFrame` 均为 dispatch frame，`recordCount` 为成功 handler 数。该事件无 operation identity，不改变 IPC ABI 5 或 Lua API。
+
+`--analyze-goodtrip-trace <syncA> <gameA> <syncB> <gameB> --session <u64> --through-frame <u32> [--format text|json]` 先执行 scoped group 校验，再配对双方 `GT_SYNC_TRACE_V2`。V2 同时记录 operationFrame 与 `Game():GetFrameCount()`，并公开 canonical plan 字段供分析器复算 64-bit FNV-1a；报告区分 outcome、plan、transition phase 和 handler-without-transition，退出码 0/1/2 分别表示匹配、诊断不一致和输入错误。
+
+### 游戏 desync 离线分析
+
+`--analyze-desync` 读取一个游戏原生 desync 目录；`desync_diff.txt` 是必需输入，framestate、游戏日志和 RNG history 缺失时降级为带 warning 的部分报告。解析器支持 2–4 个端点、非连续实体编号、可选实体字段、科学计数法和 signed zero。framestate checksum 用于反查本机端点，因此报告中的 `Player 0/1` 始终解释为端点快照编号，而不是玩家角色实体。
+
+默认从主程序同目录的 `logs` 查找 JSONL。候选必须由 desync 文件时间区间、online frame 与非零 session token 共同命中；同一进程内多局帧号重置时使用 QPC 相对时间消歧，仍不唯一则报告 `ambiguous`，不运行专用因果规则。分析窗口为 desync 前 16 帧，关注 operation dispatch、custom ready stall 和 dispatch/runtime failure。
+
+通用规则报告 checksum/RNG 分歧、纯 signed-zero 玩家差异、绝对值不超过 `1e-6` 的玩家速度残差，以及严格的“落后端 post 等于领先端 pre”实体一更新偏移。RNG history 中的 `epoxy_*` 只视为未解析地址标签，不能据此归因 OpenGL。游戏日志中的 `LOADED MOD` 与 `Running Lua Script` 分开建模，前者不能作为 Mod 实际执行证据。
+
+内置 GoodTrip profile 解码派生 port `30940`：opcode 1 为 teleport，opcode 2 为 map-held。只有唯一关联 session 同时出现 `F-2 map-held → F-1 teleport → F desync`、GoodTrip Lua 实际执行，且伴随 RNG 或实体更新分歧时，才输出高置信度“可能触发”；缺少任一证据时降为中等置信度，绝不表述为形式证明。
+
+`--analyze-desync-root` 扫描根目录并按主要 finding、最近 operation 帧偏移、RNG 分歧和实体更新偏移聚类。没有 `desync_diff.txt` 的事件目录计入 skipped，`sessions` 等非事件目录忽略。文本报告面向人工排查；`--format json` 输出稳定的 `schemaVersion: 1`，包含 source、desync、endpoints、entities、sync、timeline、findings、warnings 和批量 clusters。默认使用匿名 Endpoint 编号并隐藏绝对路径，`--include-identifiers` 才输出用户名、Steam ID 和原始路径。
+
 ## GPUI 行为
 
 窗口标题显示 `IssacOnlineSync 1.0.0`。单实例互斥量保持 `Local\IssacOnlineSync.Gui`，防止重复扫描器。
@@ -175,6 +193,10 @@ IssacOnlineSync.exe --self-test
 IssacOnlineSync.exe --test-delay <pid> <1-1000ms>
 IssacOnlineSync.exe --analyze-group <log1> <log2> [log3] [log4]
 IssacOnlineSync.exe --analyze-pair <logA> <logB>
+IssacOnlineSync.exe --analyze-group <logA> <logB> [logC] [logD] --session <u64> --through-frame <u32>
+IssacOnlineSync.exe --analyze-goodtrip-trace <syncA.jsonl> <gameA.log> <syncB.jsonl> <gameB.log> --session <u64> --through-frame <u32> [--format text|json]
+IssacOnlineSync.exe --analyze-desync <directory> [--sync-log <jsonl> | --sync-log-dir <directory>] [--format text|json] [--include-identifiers]
+IssacOnlineSync.exe --analyze-desync-root <directory> [--sync-log-dir <directory>] [--format text|json] [--include-identifiers]
 ```
 
 `--self-test` 锁定主程序架构、package version、protocol 5、IPC ABI 5、`IS10`、mapping 大小、event 布局、typed payload、sequence wrap、analyzer 和 i686 Helper 自测。
