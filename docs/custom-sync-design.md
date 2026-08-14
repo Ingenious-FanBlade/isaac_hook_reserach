@@ -6,6 +6,8 @@
 
 1.0.2 的功能基线是：Steam 2–4 peer full mesh、确定性 frame operation、`Int32`/`Float64` typed payload、由 `syncId` 派生的 port、冻结玩家映射、IPC ABI 5 和 group analyzer。
 
+Lua VM 重建后的自动恢复已在 [1.0.3 Lua State 生命周期设计](lua-state-lifecycle-design.md) 中规划。该文档当前为 Proposed，不代表 1.0.2 已实现此能力，也不修改本文的 1.0.2 产品身份、协议或发布门禁。
+
 ## 支持矩阵与正式身份
 
 | 项目 | 1.0.2 契约 |
@@ -166,3 +168,9 @@ typed smoke 每个 session 首次 ACTIVE 时故意发送 NaN、正 Infinity 和�
 - 发布前在真实 Steam 2/3/4 peer 上运行相同 Release DLL、注入器、Helper 和 smoke Mod，覆盖延迟、成员退出、新局重建和完整 group analyzer。
 
 不在 1.0.2 范围内：EOS、动态 roster、单 peer 多本地玩家、RPC、字符串/table/blob payload、同 sender/frame 多 operation、热升级或跨产品身份协商。
+
+## 1.0.3 Lua State 生命周期附录（Proposed）
+
+1.0.2 在观察到新的 `lua_State*` 后等待旧 state 再次进入 simulation `lua_pcallk` 才清理 registry refs；旧 VM 已经由游戏关闭时，这个条件不可达，会使新 VM无法重新绑定 `Isaac.Sync`。1.0.3 的拟议修复以 `lua_close` 为权威退役边界，以 `LUA_RIDX_MAINTHREAD` canonical root 和单调 generation 标识 VM，在新 state 的首个可信 callback 前重新注册 API。
+
+完整状态机、ACTIVE reset 的 ABORT 语义、IPC 事件复用、Hook 安装/卸载顺序以及验收矩阵见 [Lua State 生命周期设计](lua-state-lifecycle-design.md)。实现和发布门禁完成前，本附录不覆盖本文任何 1.0.2 契约。

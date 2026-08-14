@@ -47,7 +47,7 @@ void ResumeThreads(std::vector<HANDLE>& threads)
     }
 }
 
-void** FindIatSlot(HMODULE module, const char* import_name)
+void** FindIatSlotImpl(HMODULE module, const char* import_name)
 {
     auto* base = reinterpret_cast<std::uint8_t*>(module);
     const auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
@@ -122,9 +122,8 @@ bool RestoreRelativeCallPatch(CallPatch& patch)
     auto* displacement = reinterpret_cast<std::int32_t*>(patch.call + 1);
     if (*displacement != patch.replacement_displacement)
     {
-        patch.installed = false;
         ResumeThreads(threads);
-        return true;
+        return false;
     }
     DWORD old_protection = 0;
     bool restored = false;
@@ -142,17 +141,37 @@ bool RestoreRelativeCallPatch(CallPatch& patch)
     return restored;
 }
 
-bool InstallIatPatch(HMODULE module, const char* name, void* replacement, IatPatch& patch,
-                     void* volatile* published_original)
+void** FindIatSlot(HMODULE module, const char* name)
 {
-    void** slot = FindIatSlot(module, name);
+    return module && name ? FindIatSlotImpl(module, name) : nullptr;
+}
+
+bool ValidateIatCallsite(const std::uint8_t* call, void** expected_slot)
+{
+    if (!call || !expected_slot)
+        return false;
+    __try
+    {
+        return call[0] == 0xFF && call[1] == 0x15 &&
+               *reinterpret_cast<void* const*>(call + 2) == expected_slot;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+bool InstallIatPatch(HMODULE module, const char* name, void* replacement, IatPatch& patch,
+                     void* volatile* published_original, void* expected_original)
+{
+    void** slot = FindIatSlotImpl(module, name);
     if (!slot || !replacement || !published_original)
         return false;
     DWORD old_protection = 0;
     if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_protection))
         return false;
     void* const original = *slot;
-    if (!original || original == replacement)
+    if (!original || original == replacement || (expected_original && original != expected_original))
     {
         DWORD ignored = 0;
         VirtualProtect(slot, sizeof(void*), old_protection, &ignored);
@@ -172,8 +191,7 @@ bool RestoreIatPatch(IatPatch& patch)
         return true;
     if (*patch.slot != patch.replacement)
     {
-        patch.installed = false;
-        return true;
+        return false;
     }
     DWORD old_protection = 0;
     bool restored = false;

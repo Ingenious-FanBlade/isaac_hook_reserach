@@ -85,14 +85,21 @@ namespace isaac_sync::runtime
     CallPatch g_frame_patch{};
     CallPatch g_dispatch_patch{};
     IatPatch g_steam_context_patch{};
+    IatPatch g_lua_close_patch{};
+    IatPatch g_lua_newstate_patch{};
+    IatPatch g_lua_lnewstate_patch{};
     IatPatch g_lua_pcall_patch{};
     volatile LONG g_unloading = 0;
     volatile LONG g_shutdown_started = 0;
     volatile LONG g_active_hooks = 0;
+    volatile LONG g_hooks_ready = 0;
     volatile LONG g_steam_context_state = 0;
     SRWLOCK g_steam_context_lock = SRWLOCK_INIT;
 
     LuaAdapter g_lua_adapter{};
+    auto &g_lua_newstate = g_lua_adapter.newstate;
+    auto &g_lua_lnewstate = g_lua_adapter.lnewstate;
+    auto &g_lua_close = g_lua_adapter.close;
     auto &g_lua_pcallk = g_lua_adapter.pcallk;
     auto &g_lua_checkstack = g_lua_adapter.checkstack;
     auto &g_lua_gettop = g_lua_adapter.gettop;
@@ -113,7 +120,7 @@ namespace isaac_sync::runtime
     auto &g_lua_pushvalue = g_lua_adapter.pushvalue;
     auto &g_lua_ref = g_lua_adapter.ref;
     auto &g_lua_unref = g_lua_adapter.unref;
-    void *g_lua_state = nullptr;
+    LuaLifecycleTracker g_lua_lifecycle{};
     std::array<LuaManifestEntry, kManifestCapacity> g_manifest{};
     std::uint32_t g_manifest_count = 0;
     Hash256 g_manifest_hash{};
@@ -123,6 +130,8 @@ namespace isaac_sync::runtime
     volatile LONG g_lua_cleanup_pending = 0;
     volatile LONG g_lua_cleanup_complete = 0;
     volatile LONG g_manifest_reset_pending = 0;
+    volatile LONG g_lua_handler_dispatch_depth = 0;
+    thread_local std::uint32_t g_lua_create_depth = 0;
 
     LocalFrameSealer g_local_sealer{};
     std::array<FrameStore, kMaximumPeerCount> g_remote_stores{};
@@ -158,6 +167,9 @@ namespace isaac_sync::runtime
     std::unique_ptr<GroupSessionProtocolEngine> g_session;
 
     extern "C" bool __fastcall FrameUpdateHook(void *self, void *unused);
+    void *__cdecl LuaNewstateHook(LuaAllocFn allocator, void *user_data);
+    void *__cdecl LuaLNewstateHook();
+    void __cdecl LuaCloseHook(void *state);
     extern "C" std::uint32_t __fastcall DispatchHook(void *self, void *unused,
                                                      std::uint32_t argument);
     void *__cdecl SteamContextInitHook(void *init_data);
@@ -556,7 +568,8 @@ namespace isaac_sync::runtime
     {
         EnterHook();
         void *context = g_steam_context_init(init_data);
-        if (InterlockedCompareExchange(&g_unloading, 0, 0) == 0 &&
+        if (InterlockedCompareExchange(&g_hooks_ready, 0, 0) != 0 &&
+            InterlockedCompareExchange(&g_unloading, 0, 0) == 0 &&
             init_data == g_main_base + kSteamNetworkingContextRva)
         {
             bool descriptor_matches = false;
@@ -1427,32 +1440,36 @@ namespace isaac_sync::runtime
                             : "联机会话结束；等待 Lua manifest 清理");
     }
 
-    void BeginLuaStateTransition()
+    void HandleUnexpectedLuaRoot(void *observed_root)
     {
-        const bool fatal = g_session && (g_session->State() == RuntimeState::Active ||
-                                         g_session->State() == RuntimeState::FailedFatal);
-        FailRuntime(ErrorCode::LuaStateChanged,
-                    "a different game lua_State was observed before cleanup", fatal);
-        if (fatal)
+        if (!g_lua_lifecycle.LatchUnexpectedRoot(observed_root))
             return;
-
-        // The old state still owns C closures and registry references.  Stop the
-        // pre-active session, then wait until that exact state reaches the verified
-        // pcall boundary before removing them.  A new state is never bound early.
-        RequestSessionReset(true, ManifestResetMode::Clear);
-        InterlockedExchange(&g_manifest_reset_pending, 0);
-        InterlockedExchange(&g_lua_cleanup_complete, 0);
-        InterlockedExchange(&g_lua_cleanup_pending, 1);
+        const RuntimeState session_state = g_session ? g_session->State() : RuntimeState::Dormant;
+        const bool fatal = session_state == RuntimeState::Active ||
+                           session_state == RuntimeState::FailedFatal;
+        if (g_session)
+        {
+            if (fatal)
+                g_session->AbortForLifecycleReset();
+            else if (session_state == RuntimeState::Discovering ||
+                     session_state == RuntimeState::Hello ||
+                     session_state == RuntimeState::Warmup)
+                g_session->EndGracefully();
+        }
+        RequestSessionReset(false, ManifestResetMode::Preserve);
         if (g_shared)
         {
-            LONG flags = InterlockedCompareExchange(&g_shared->flags, 0, 0);
-            flags &= ~(IpcFlagStartRequested | IpcFlagSessionBound |
-                       IpcFlagCoordinator | IpcFlagActivationCommitted);
-            flags |= IpcFlagLuaCleanupPending;
-            InterlockedExchange(&g_shared->flags, flags);
+            InterlockedExchange(&g_shared->error_code,
+                                static_cast<LONG>(ErrorCode::LuaStateChanged));
+            CopyText(g_shared->error_detail, sizeof(g_shared->error_detail),
+                     "a different canonical Lua root was observed without lua_close");
         }
-        SetRuntimeState(RuntimeState::FailedPreActive,
-                        "FAILED_PRE_ACTIVE：等待旧 Lua state 安全清理后重新绑定");
+        SetRuntimeState(fatal ? RuntimeState::FailedFatal : RuntimeState::FailedPreActive,
+                        fatal ? "FAILED_FATAL：Lua root 未经 close 被替换"
+                              : "FAILED_PRE_ACTIVE：Lua root 未经 close 被替换");
+        PublishEvent(IpcEventType::SyncFailure,
+                     "a different canonical Lua root was observed without lua_close",
+                     static_cast<std::uint32_t>(ErrorCode::LuaStateChanged), fatal ? 1u : 0u);
     }
 
     int LuaError(void *state, const char *message)
@@ -1471,18 +1488,9 @@ namespace isaac_sync::runtime
                    kLuaSimulationPcallReturnRva;
     }
 
-    void ClearManifestRefs(void *state)
+    void ResetManifestNativeState()
     {
-        if (!state)
-            return;
-        for (std::uint32_t index = 0; index < g_manifest_count; ++index)
-        {
-            if (g_manifest[index].handler_ref >= 0)
-            {
-                g_lua_unref(state, kLuaRegistryIndex, g_manifest[index].handler_ref);
-            }
-            g_manifest[index] = {};
-        }
+        g_manifest = {};
         g_manifest_count = 0;
         g_manifest_hash.fill(0);
         g_pending_manifest_hash.fill(0);
@@ -1506,6 +1514,28 @@ namespace isaac_sync::runtime
                        IpcFlagCoordinator | IpcFlagActivationCommitted);
             InterlockedExchange(&g_shared->flags, flags);
         }
+    }
+
+    void ClearManifestRefs(void *state, std::uint16_t &released)
+    {
+        if (state)
+        {
+            for (std::uint32_t index = 0; index < g_manifest_count; ++index)
+            {
+                if (g_manifest[index].handler_ref >= 0)
+                {
+                    g_lua_unref(state, kLuaRegistryIndex, g_manifest[index].handler_ref);
+                    ++released;
+                }
+            }
+        }
+        ResetManifestNativeState();
+    }
+
+    void ClearManifestRefs(void *state)
+    {
+        std::uint16_t released = 0;
+        ClearManifestRefs(state, released);
     }
 
     bool PushRawIsaacTable(void *state)
@@ -1532,10 +1562,14 @@ namespace isaac_sync::runtime
     {
         if (!state)
             return true;
-        const int top = g_lua_gettop(state);
+        int top = 0;
+        bool have_top = false;
+        bool restored = false;
         bool success = false;
         __try
         {
+            top = g_lua_gettop(state);
+            have_top = true;
             if (PushRawIsaacTable(state))
             {
                 g_lua_pushstring(state, "Sync");
@@ -1544,33 +1578,61 @@ namespace isaac_sync::runtime
                 success = true;
             }
             g_lua_settop(state, top);
+            restored = true;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
             success = false;
         }
+        if (have_top && !restored)
+        {
+            __try
+            {
+                g_lua_settop(state, top);
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER)
+            {
+            }
+        }
         return success;
     }
 
-    bool RegisterLuaApi(void *state)
+    std::uint64_t LuaRootValue(void *root)
     {
-        if (!state)
+        return static_cast<std::uint64_t>(static_cast<std::uint32_t>(
+            reinterpret_cast<std::uintptr_t>(root)));
+    }
+
+    bool ValidateBoundLuaCall(void *state, LuaLifecycleSnapshot *bound = nullptr)
+    {
+        if (!g_shared || !state || GetCurrentThreadId() != g_shared->main_thread_id)
             return false;
-        if (g_lua_state && g_lua_state != state)
-        {
-            FailRuntime(ErrorCode::LuaStateChanged,
-                        "a different game lua_State was observed before cleanup",
-                        g_session && g_session->State() == RuntimeState::Active);
+        void *root = nullptr;
+        if (ResolveCanonicalLuaRoot(g_lua_adapter, state, root) !=
+            CanonicalLuaRootResult::Success)
             return false;
-        }
-        if (g_lua_state == state)
-            return true;
-        const int top = g_lua_gettop(state);
+        const LuaLifecycleSnapshot snapshot = g_lua_lifecycle.Snapshot();
+        if (snapshot.phase != LuaLifecyclePhase::Bound || !snapshot.gate_open ||
+            snapshot.root != root)
+            return false;
+        if (bound)
+            *bound = snapshot;
+        return true;
+    }
+
+    bool RegisterLuaApi(void *state, std::uint64_t generation)
+    {
+        if (!state || !generation)
+            return false;
+        int top = 0;
         bool success = false;
+        bool attached = false;
         PublishEvent(IpcEventType::LuaBindBegin,
-                     "在已验证 Lua state 上开始 raw Isaac.Sync 绑定");
+                     "在已验证 canonical Lua root 上开始 raw Isaac.Sync 绑定",
+                     generation, LuaRootValue(state), 0, 0, 0, 0, 3);
         __try
         {
+            top = g_lua_gettop(state);
             if (PushRawIsaacTable(state))
             {
                 g_lua_createtable(state, 0, 7);
@@ -1587,6 +1649,7 @@ namespace isaac_sync::runtime
                 g_lua_pushstring(state, "Sync");
                 g_lua_pushvalue(state, -2);
                 g_lua_rawset(state, -4);
+                attached = true;
                 success = true;
             }
             g_lua_settop(state, top);
@@ -1596,17 +1659,26 @@ namespace isaac_sync::runtime
             success = false;
         }
         if (!success)
+        {
+            if (attached)
+                RemoveLuaApi(state);
             return false;
-        g_lua_state = state;
+        }
+        if (!g_lua_lifecycle.CommitBinding(state, generation))
+        {
+            RemoveLuaApi(state);
+            return false;
+        }
         if (g_shared)
             InterlockedOr(&g_shared->flags, IpcFlagLuaBound);
-        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync 1.0.2 七项 API 已绑定");
+        PublishEvent(IpcEventType::LuaBound, "Isaac.Sync 七项 API 已绑定",
+                     generation, LuaRootValue(state), 0, 0, 0, 0, 3);
         return true;
     }
 
     int __cdecl LuaRegister(void *state)
     {
-        if (state != g_lua_state || GetCurrentThreadId() != g_shared->main_thread_id)
+        if (!ValidateBoundLuaCall(state))
         {
             return LuaError(state, "Isaac.Sync.Register must run on the bound main Lua state");
         }
@@ -1681,7 +1753,7 @@ namespace isaac_sync::runtime
 
     int __cdecl LuaStart(void *state)
     {
-        if (state != g_lua_state || GetCurrentThreadId() != g_shared->main_thread_id)
+        if (!ValidateBoundLuaCall(state))
         {
             return LuaError(state, "Isaac.Sync.Start must run on the bound main Lua state");
         }
@@ -1722,9 +1794,11 @@ namespace isaac_sync::runtime
         return 1;
     }
 
-    void FreezeManifestAfterLuaCallback(void *state, int callback_status)
+    void FreezeManifestAfterLuaCallback(void *callback_root, std::uint64_t generation,
+                                        int callback_status)
     {
-        if (callback_status != 0 || state != g_lua_state ||
+        if (callback_status != 0 ||
+            !g_lua_lifecycle.IsBoundCall(callback_root, generation) ||
             g_manifest_invalid.IsInvalid() || g_manifest_count == 0 ||
             !g_manifest_start.TryFreezeAfterCallback(true))
         {
@@ -1743,6 +1817,8 @@ namespace isaac_sync::runtime
 
     int __cdecl LuaIsActive(void *state)
     {
+        if (!ValidateBoundLuaCall(state))
+            return LuaError(state, "Isaac.Sync.IsActive must run on the bound Lua VM");
         if (g_lua_gettop(state) != 0)
             return LuaError(state, "IsActive takes no arguments");
         const bool active = g_shared &&
@@ -1754,6 +1830,8 @@ namespace isaac_sync::runtime
 
     int __cdecl LuaGetLocalSlot(void *state)
     {
+        if (!ValidateBoundLuaCall(state))
+            return LuaError(state, "Isaac.Sync.GetLocalSlot must run on the bound Lua VM");
         if (g_lua_gettop(state) != 0)
             return LuaError(state, "GetLocalSlot takes no arguments");
         if (g_roster.peer_count < 2 || g_local_slot >= g_roster.peer_count)
@@ -1765,6 +1843,8 @@ namespace isaac_sync::runtime
 
     int __cdecl LuaGetPeerCount(void *state)
     {
+        if (!ValidateBoundLuaCall(state))
+            return LuaError(state, "Isaac.Sync.GetPeerCount must run on the bound Lua VM");
         if (g_lua_gettop(state) != 0)
             return LuaError(state, "GetPeerCount takes no arguments");
         if (g_roster.peer_count < 2 || g_roster.peer_count > kMaximumPeerCount)
@@ -1776,8 +1856,7 @@ namespace isaac_sync::runtime
 
     int __cdecl LuaGetPlayerIndexForSlot(void *state)
     {
-        if (!g_shared || state != g_lua_state ||
-            GetCurrentThreadId() != g_shared->main_thread_id)
+        if (!ValidateBoundLuaCall(state))
         {
             return LuaError(state,
                             "GetPlayerIndexForSlot must run on the bound main Lua state");
@@ -1821,8 +1900,7 @@ namespace isaac_sync::runtime
 
     int __cdecl LuaSend(void *state)
     {
-        if (!g_shared || state != g_lua_state ||
-            GetCurrentThreadId() != g_shared->main_thread_id)
+        if (!ValidateBoundLuaCall(state))
         {
             return RejectLuaSend(state, ErrorCode::LuaSendInactive,
                                  "Isaac.Sync.Send must run on the bound main Lua state");
@@ -1911,74 +1989,315 @@ namespace isaac_sync::runtime
         return 1;
     }
 
+    bool RetireSessionForLuaClose()
+    {
+        const RuntimeState session_state = g_session ? g_session->State() : RuntimeState::Dormant;
+        const bool fatal = session_state == RuntimeState::Active ||
+                           session_state == RuntimeState::FailedFatal;
+        if (g_session)
+        {
+            if (fatal)
+                g_session->AbortForLifecycleReset();
+            else if (session_state == RuntimeState::Discovering ||
+                     session_state == RuntimeState::Hello ||
+                     session_state == RuntimeState::Warmup)
+                g_session->EndGracefully();
+        }
+        RequestSessionReset(false, ManifestResetMode::Clear);
+        InterlockedExchange(&g_manifest_reset_pending, 0);
+        return fatal;
+    }
+
+    void RecordLuaCleanupUnsafe(bool fatal, const char *detail)
+    {
+        if (g_shared)
+        {
+            InterlockedExchange(&g_shared->error_code,
+                                static_cast<LONG>(ErrorCode::LuaCleanupUnsafe));
+            CopyText(g_shared->error_detail, sizeof(g_shared->error_detail), detail);
+        }
+        SetRuntimeState(fatal ? RuntimeState::FailedFatal : RuntimeState::FailedPreActive,
+                        fatal ? "FAILED_FATAL：Lua close 清理不安全"
+                              : "FAILED_PRE_ACTIVE：Lua close 清理不安全");
+        PublishEvent(IpcEventType::SyncFailure, detail,
+                     static_cast<std::uint32_t>(ErrorCode::LuaCleanupUnsafe), fatal ? 1u : 0u);
+    }
+
+    bool TryShutdownLuaCleanup(void *root, const LuaLifecycleSnapshot &snapshot)
+    {
+        if (!g_shared || snapshot.phase != LuaLifecyclePhase::Bound || snapshot.root != root ||
+            GetCurrentThreadId() != g_shared->main_thread_id ||
+            InterlockedCompareExchange(&g_lua_handler_dispatch_depth, 0, 0) != 0)
+            return false;
+        bool success = false;
+        __try
+        {
+            ClearManifestRefs(root);
+            success = RemoveLuaApi(root);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            success = false;
+            ResetManifestNativeState();
+        }
+        if (!success ||
+            !g_lua_lifecycle.CompleteShutdownCleanup(root, snapshot.generation))
+            return false;
+        InterlockedExchange(&g_manifest_reset_pending, 0);
+        InterlockedExchange(&g_lua_cleanup_pending, 0);
+        InterlockedExchange(&g_lua_cleanup_complete, 1);
+        if (g_shared)
+        {
+            InterlockedAnd(&g_shared->flags,
+                           static_cast<LONG>(~(IpcFlagLuaBound | IpcFlagLuaCleanupPending |
+                                               IpcFlagStartRequested | IpcFlagManifestFrozen)));
+        }
+        PublishEvent(IpcEventType::LuaCleanupComplete,
+                     "Lua refs 与 Isaac.Sync 已为 DLL 主动卸载清理",
+                     snapshot.generation, LuaRootValue(root), 0, 0, 0, 0, 3);
+        return true;
+    }
+
+    void *__cdecl LuaNewstateHook(LuaAllocFn allocator, void *user_data)
+    {
+        EnterHook();
+        const bool outermost = g_lua_create_depth++ == 0;
+        void *state = nullptr;
+        __try
+        {
+            state = g_lua_newstate(allocator, user_data);
+            if (outermost && state &&
+                InterlockedCompareExchange(&g_hooks_ready, 0, 0) != 0 &&
+                InterlockedCompareExchange(&g_unloading, 0, 0) == 0)
+            {
+                PublishEvent(IpcEventType::LuaStateCreated, "lua_newstate 创建 Lua root",
+                             0, LuaRootValue(state), 0, 0, 0, 0, 1);
+            }
+        }
+        __finally
+        {
+            --g_lua_create_depth;
+            LeaveHook();
+        }
+        return state;
+    }
+
+    void *__cdecl LuaLNewstateHook()
+    {
+        EnterHook();
+        const bool outermost = g_lua_create_depth++ == 0;
+        void *state = nullptr;
+        __try
+        {
+            state = g_lua_lnewstate();
+            if (outermost && state &&
+                InterlockedCompareExchange(&g_hooks_ready, 0, 0) != 0 &&
+                InterlockedCompareExchange(&g_unloading, 0, 0) == 0)
+            {
+                PublishEvent(IpcEventType::LuaStateCreated, "luaL_newstate 创建 Lua root",
+                             0, LuaRootValue(state), 0, 0, 0, 0, 2);
+            }
+        }
+        __finally
+        {
+            --g_lua_create_depth;
+            LeaveHook();
+        }
+        return state;
+    }
+
+    void __cdecl LuaCloseHook(void *state)
+    {
+        EnterHook();
+        LuaLifecycleSnapshot closing{};
+        LuaCloseDisposition disposition = LuaCloseDisposition::Auxiliary;
+        std::uint16_t released_refs = 0;
+        bool original_returned = false;
+        bool cleanup_safe = true;
+        bool session_was_fatal = false;
+        const bool observe = InterlockedCompareExchange(&g_hooks_ready, 0, 0) != 0 &&
+                             InterlockedCompareExchange(&g_unloading, 0, 0) == 0;
+        __try
+        {
+            if (observe)
+                disposition = g_lua_lifecycle.BeginClose(state, closing);
+            if (!observe || disposition == LuaCloseDisposition::BoundReentrant)
+            {
+                g_lua_close(state);
+                original_returned = true;
+            }
+            else if (disposition == LuaCloseDisposition::NullState)
+            {
+                PublishEvent(IpcEventType::Error, "lua_close 收到空 state；保持 active generation 不变");
+                g_lua_close(state);
+                original_returned = true;
+            }
+            else if (disposition == LuaCloseDisposition::Auxiliary)
+            {
+                PublishEvent(IpcEventType::LuaStateClosing, "辅助 Lua root 正在关闭",
+                             0, LuaRootValue(state), 0, 0, 0, 0, 4);
+                g_lua_close(state);
+                original_returned = true;
+                PublishEvent(IpcEventType::LuaStateRetired, "辅助 Lua root 已关闭",
+                             0, LuaRootValue(state), 0, 0, 0, 0, 4);
+            }
+            else
+            {
+                PublishEvent(IpcEventType::LuaStateClosing, "bound Lua generation 正在关闭",
+                             closing.generation, LuaRootValue(state), 0, 0, 0, 0, 3);
+                cleanup_safe = g_shared &&
+                               GetCurrentThreadId() == g_shared->main_thread_id &&
+                               InterlockedCompareExchange(&g_lua_handler_dispatch_depth, 0, 0) == 0;
+                session_was_fatal = RetireSessionForLuaClose();
+                if (cleanup_safe)
+                {
+                    __try
+                    {
+                        ClearManifestRefs(state, released_refs);
+                        cleanup_safe = RemoveLuaApi(state);
+                    }
+                    __except (EXCEPTION_EXECUTE_HANDLER)
+                    {
+                        cleanup_safe = false;
+                    }
+                }
+                if (!cleanup_safe)
+                {
+                    ResetManifestNativeState();
+                    RecordLuaCleanupUnsafe(session_was_fatal,
+                                           "bound lua_close could not safely release Lua refs/API");
+                }
+                if (g_shared)
+                {
+                    InterlockedAnd(&g_shared->flags,
+                                   static_cast<LONG>(~(IpcFlagLuaBound |
+                                                       IpcFlagStartRequested |
+                                                       IpcFlagManifestFrozen |
+                                                       IpcFlagSessionBound |
+                                                       IpcFlagCoordinator |
+                                                       IpcFlagActivationCommitted |
+                                                       IpcFlagLuaCleanupPending)));
+                }
+                g_lua_lifecycle.UnregisterClosingRoot(state, closing.generation);
+                g_lua_close(state);
+                original_returned = true;
+                if (g_lua_lifecycle.CompleteClose(state, closing.generation))
+                {
+                    PublishEvent(IpcEventType::LuaStateRetired, "bound Lua generation 已退役",
+                                 closing.generation, LuaRootValue(state), 0, 0, 0, 0, 3,
+                                 released_refs);
+                    if (InterlockedCompareExchange(&g_shutdown_started, 0, 0) != 0)
+                    {
+                        InterlockedExchange(&g_lua_cleanup_pending, 0);
+                        InterlockedExchange(&g_lua_cleanup_complete, 1);
+                    }
+                    if (InterlockedCompareExchange(&g_shutdown_started, 0, 0) == 0 &&
+                        cleanup_safe)
+                    {
+                        if (g_shared &&
+                            InterlockedCompareExchange(&g_shared->error_code, 0, 0) ==
+                                static_cast<LONG>(ErrorCode::LuaStateChanged))
+                        {
+                            InterlockedExchange(&g_shared->error_code,
+                                                static_cast<LONG>(ErrorCode::None));
+                            CopyText(g_shared->error_detail, sizeof(g_shared->error_detail), "");
+                        }
+                        SetRuntimeState(RuntimeState::Dormant,
+                                        "DORMANT：Lua generation 已退役；等待新 root");
+                    }
+                }
+            }
+        }
+        __finally
+        {
+            // If original lua_close raises, CompleteClose is deliberately skipped;
+            // the lifecycle remains Closing and its API gate stays shut.
+            (void)original_returned;
+            LeaveHook();
+        }
+    }
+
     int __cdecl LuaPcallkHook(void *state, int nargs, int nresults, int errfunc,
                               std::intptr_t context, void *continuation)
     {
         void *const return_address = _ReturnAddress();
         EnterHook();
+        int result = 0;
+        void *callback_root = nullptr;
+        std::uint64_t callback_generation = 0;
         const bool main_lua_call = IsMainLuaCall(return_address);
-        if (InterlockedCompareExchange(&g_unloading, 0, 0) == 0 &&
-            main_lua_call)
+        __try
         {
-            if (InterlockedCompareExchange(&g_lua_cleanup_pending, 0, 0) != 0 &&
-                state == g_lua_state)
+            if (InterlockedCompareExchange(&g_unloading, 0, 0) == 0 &&
+                InterlockedCompareExchange(&g_hooks_ready, 0, 0) != 0 && main_lua_call)
             {
-                ClearManifestRefs(state);
-                if (RemoveLuaApi(state))
-                {
-                    g_lua_state = nullptr;
-                    InterlockedExchange(&g_lua_cleanup_pending, 0);
-                    InterlockedExchange(&g_lua_cleanup_complete, 1);
-                    if (g_shared)
-                    {
-                        InterlockedAnd(
-                            &g_shared->flags,
-                            static_cast<LONG>(~(IpcFlagLuaBound | IpcFlagLuaCleanupPending)));
-                    }
-                    PublishEvent(IpcEventType::LuaCleanupComplete,
-                                 "Lua refs 与 Isaac.Sync 已在主线程清理");
-                    if (InterlockedCompareExchange(&g_shutdown_started, 0, 0) == 0)
-                    {
-                        InterlockedExchange(&g_shared->error_code,
-                                            static_cast<LONG>(ErrorCode::None));
-                        CopyText(g_shared->error_detail, sizeof(g_shared->error_detail), "");
-                        SetRuntimeState(RuntimeState::Dormant,
-                                        "DORMANT：旧 Lua state 已清理；等待新 state 重新绑定");
-                    }
-                }
-            }
-            else if (InterlockedCompareExchange(&g_lua_cleanup_pending, 0, 0) != 0)
-            {
-                // A different state cannot be bound until the old state has crossed
-                // this same verified boundary and removed our closures and refs.
-            }
-            else if (InterlockedCompareExchange(&g_manifest_reset_pending, 0, 0) != 0 &&
-                     state == g_lua_state)
-            {
-                InterlockedExchange(&g_manifest_reset_pending, 0);
-                ClearManifestRefs(state);
-                SetRuntimeState(RuntimeState::Dormant, "DORMANT：会话已清理，等待重新 Register/Start");
-            }
-            else if (!g_lua_state)
-            {
-                if (!RegisterLuaApi(state))
+                if (ResolveCanonicalLuaRoot(g_lua_adapter, state, callback_root) !=
+                    CanonicalLuaRootResult::Success)
                 {
                     FailRuntime(ErrorCode::LuaRegistrationFailed,
-                                "failed to bind Isaac.Sync on the verified Lua callback", false);
+                                "failed to resolve canonical Lua main thread", false);
+                    callback_root = nullptr;
+                }
+                else
+                {
+                    const LuaLifecycleSnapshot snapshot = g_lua_lifecycle.Snapshot();
+                    if (InterlockedCompareExchange(&g_lua_cleanup_pending, 0, 0) != 0)
+                    {
+                        if (snapshot.root == callback_root)
+                            TryShutdownLuaCleanup(callback_root, snapshot);
+                    }
+                    else if (snapshot.phase == LuaLifecyclePhase::Bound &&
+                             snapshot.root == callback_root &&
+                             InterlockedCompareExchange(&g_manifest_reset_pending, 0, 0) != 0)
+                    {
+                        InterlockedExchange(&g_manifest_reset_pending, 0);
+                        ClearManifestRefs(callback_root);
+                        SetRuntimeState(RuntimeState::Dormant,
+                                        "DORMANT：会话已清理，等待重新 Register/Start");
+                        callback_generation = snapshot.generation;
+                    }
+                    else
+                    {
+                        const LuaBindingDecision decision =
+                            g_lua_lifecycle.PrepareBinding(callback_root);
+                        if (decision.disposition == LuaBindingDisposition::Bind)
+                        {
+                            if (RegisterLuaApi(callback_root, decision.generation))
+                                callback_generation = decision.generation;
+                            else
+                                FailRuntime(ErrorCode::LuaRegistrationFailed,
+                                            "failed to bind Isaac.Sync transactionally", false);
+                        }
+                        else if (decision.disposition == LuaBindingDisposition::AlreadyBound)
+                        {
+                            const LuaLifecycleSnapshot current = g_lua_lifecycle.Snapshot();
+                            if (current.gate_open)
+                                callback_generation = decision.generation;
+                        }
+                        else if (decision.disposition == LuaBindingDisposition::DifferentRoot)
+                        {
+                            HandleUnexpectedLuaRoot(callback_root);
+                        }
+                        else if (decision.disposition ==
+                                 LuaBindingDisposition::GenerationExhausted)
+                        {
+                            FailRuntime(ErrorCode::LuaRegistrationFailed,
+                                        "Lua generation counter exhausted", false);
+                        }
+                    }
                 }
             }
-            else if (g_lua_state != state)
+            result = g_lua_pcallk(state, nargs, nresults, errfunc, context, continuation);
+            if (main_lua_call && callback_root && callback_generation &&
+                InterlockedCompareExchange(&g_unloading, 0, 0) == 0)
             {
-                BeginLuaStateTransition();
+                FreezeManifestAfterLuaCallback(callback_root, callback_generation, result);
             }
         }
-        const int result = g_lua_pcallk(state, nargs, nresults, errfunc, context, continuation);
-        if (main_lua_call &&
-            InterlockedCompareExchange(&g_unloading, 0, 0) == 0)
+        __finally
         {
-            FreezeManifestAfterLuaCallback(state, result);
+            LeaveHook();
         }
-        LeaveHook();
         return result;
     }
 
@@ -2006,48 +2325,57 @@ namespace isaac_sync::runtime
                 return HandlerInvokeResult::UnknownPort;
             if (manifest->handler_ref < 0)
                 return HandlerInvokeResult::InvalidRef;
-            if (!g_lua_state || !g_shared || GetCurrentThreadId() != g_shared->main_thread_id ||
-                !g_lua_checkstack(g_lua_state, 5))
+            const LuaLifecycleSnapshot lifecycle = g_lua_lifecycle.Snapshot();
+            void *const root = lifecycle.root;
+            if (lifecycle.phase != LuaLifecyclePhase::Bound || !lifecycle.gate_open || !root ||
+                !g_shared || GetCurrentThreadId() != g_shared->main_thread_id ||
+                !g_lua_checkstack(root, 5))
                 return HandlerInvokeResult::StackFailure;
-            const int top = g_lua_gettop(g_lua_state);
+            const int top = g_lua_gettop(root);
             HandlerInvokeResult result = HandlerInvokeResult::LuaFailure;
+            InterlockedIncrement(&g_lua_handler_dispatch_depth);
             __try
             {
-                g_lua_rawgeti(g_lua_state, kLuaRegistryIndex, manifest->handler_ref);
-                if (g_lua_type(g_lua_state, -1) != kLuaTypeFunction)
+                g_lua_rawgeti(root, kLuaRegistryIndex, manifest->handler_ref);
+                if (g_lua_type(root, -1) != kLuaTypeFunction)
                 {
                     result = HandlerInvokeResult::InvalidRef;
                 }
                 else
                 {
-                    g_lua_pushinteger(g_lua_state, sender_slot);
-                    g_lua_pushinteger(g_lua_state, operation.opcode);
-                    if (!PushLuaNumericPayload(g_lua_adapter, g_lua_state, operation))
+                    g_lua_pushinteger(root, sender_slot);
+                    g_lua_pushinteger(root, operation.opcode);
+                    if (!PushLuaNumericPayload(g_lua_adapter, root, operation))
                     {
                         result = HandlerInvokeResult::LuaFailure;
                     }
                     else
                     {
-                        g_lua_pushinteger(g_lua_state, frame);
-                        const int status = g_lua_pcallk(g_lua_state, 4, 0, 0, 0, nullptr);
+                        g_lua_pushinteger(root, frame);
+                        const int status = g_lua_pcallk(root, 4, 0, 0, 0, nullptr);
                         result = status == 0   ? HandlerInvokeResult::Success
                                  : status == 1 ? HandlerInvokeResult::YieldFailure
                                                : HandlerInvokeResult::PcallFailure;
                     }
                 }
-                g_lua_settop(g_lua_state, top);
+                if (g_lua_lifecycle.IsBoundCall(root, lifecycle.generation))
+                    g_lua_settop(root, top);
+                else
+                    result = HandlerInvokeResult::LuaFailure;
             }
             __except (EXCEPTION_EXECUTE_HANDLER)
             {
                 result = HandlerInvokeResult::LuaFailure;
                 __try
                 {
-                    g_lua_settop(g_lua_state, top);
+                    if (g_lua_lifecycle.IsBoundCall(root, lifecycle.generation))
+                        g_lua_settop(root, top);
                 }
                 __except (EXCEPTION_EXECUTE_HANDLER)
                 {
                 }
             }
+            InterlockedDecrement(&g_lua_handler_dispatch_depth);
             if (result == HandlerInvokeResult::Success)
             {
                 InterlockedIncrement64(&g_shared->handler_invocations);
@@ -2104,6 +2432,7 @@ namespace isaac_sync::runtime
         RuntimeHandlerInvoker invoker;
         RuntimeOriginalDispatch original;
         if (!g_shared || !g_session || g_session->State() != RuntimeState::Active ||
+            InterlockedCompareExchange(&g_hooks_ready, 0, 0) == 0 ||
             InterlockedCompareExchange(&g_unloading, 0, 0) != 0)
         {
             const std::uint32_t passthrough = original.Call(self, argument);
@@ -2186,6 +2515,22 @@ namespace isaac_sync::runtime
     extern "C" bool __fastcall FrameUpdateHook(void *self, void *)
     {
         EnterHook();
+        if (InterlockedCompareExchange(&g_hooks_ready, 0, 0) == 0 ||
+            InterlockedCompareExchange(&g_unloading, 0, 0) != 0)
+        {
+            const bool passthrough = g_frame_update(self);
+            LeaveHook();
+            return passthrough;
+        }
+        const LuaLifecycleSnapshot lua_lifecycle = g_lua_lifecycle.Snapshot();
+        if (lua_lifecycle.phase == LuaLifecyclePhase::Bound &&
+            lua_lifecycle.unexpected_root_latched && g_shared &&
+            static_cast<RuntimeState>(InterlockedCompareExchange(
+                &g_shared->runtime_state, 0, 0)) == RuntimeState::FailedFatal)
+        {
+            LeaveHook();
+            return false;
+        }
         const std::uint64_t now_ms = MonotonicMs();
         const std::uint32_t frame = ReadOnlineFrame(self);
         if (g_shared && frame != UINT32_MAX)
@@ -2516,34 +2861,47 @@ namespace isaac_sync::runtime
             SetRuntimeState(RuntimeState::FailedPreActive, "Lua runtime 校验失败");
             return 4;
         }
-        if (!InstallIatPatch(g_main_module, "SteamInternal_ContextInit",
-                             reinterpret_cast<void *>(&SteamContextInitHook), g_steam_context_patch,
-                             reinterpret_cast<void *volatile *>(&g_steam_context_init)))
+        g_runtime_steam_api = std::make_unique<RuntimeSteamApi>();
+        g_runtime_callbacks = std::make_unique<RuntimeCallbacks>();
+        InterlockedExchange(&g_hooks_ready, 0);
+        const bool hooks_installed =
+            InstallIatPatch(g_main_module, "lua_close",
+                            reinterpret_cast<void *>(&LuaCloseHook), g_lua_close_patch,
+                            reinterpret_cast<void *volatile *>(&g_lua_close),
+                            reinterpret_cast<void *>(g_lua_close)) &&
+            InstallIatPatch(g_main_module, "lua_newstate",
+                            reinterpret_cast<void *>(&LuaNewstateHook), g_lua_newstate_patch,
+                            reinterpret_cast<void *volatile *>(&g_lua_newstate),
+                            reinterpret_cast<void *>(g_lua_newstate)) &&
+            InstallIatPatch(g_main_module, "luaL_newstate",
+                            reinterpret_cast<void *>(&LuaLNewstateHook), g_lua_lnewstate_patch,
+                            reinterpret_cast<void *volatile *>(&g_lua_lnewstate),
+                            reinterpret_cast<void *>(g_lua_lnewstate)) &&
+            InstallIatPatch(g_main_module, "lua_pcallk",
+                            reinterpret_cast<void *>(&LuaPcallkHook), g_lua_pcall_patch,
+                            reinterpret_cast<void *volatile *>(&g_lua_pcallk),
+                            reinterpret_cast<void *>(g_lua_pcallk)) &&
+            InstallFramePatch() && InstallDispatchPatch() &&
+            InstallIatPatch(g_main_module, "SteamInternal_ContextInit",
+                            reinterpret_cast<void *>(&SteamContextInitHook), g_steam_context_patch,
+                            reinterpret_cast<void *volatile *>(&g_steam_context_init));
+        if (!hooks_installed)
         {
-            SetCompatibility(CompatibilityState::Unsupported, ErrorCode::HookInstallFailed,
-                             "加载失败：无法安装 Steam context observer");
-            SetRuntimeState(RuntimeState::FailedPreActive, "Steam IAT Hook 安装失败");
-            return 5;
-        }
-        if (!InstallIatPatch(g_main_module, "lua_pcallk", reinterpret_cast<void *>(&LuaPcallkHook),
-                             g_lua_pcall_patch,
-                             reinterpret_cast<void *volatile *>(&g_lua_pcallk)) ||
-            !InstallFramePatch() ||
-            !InstallDispatchPatch())
-        {
+            RestoreIatPatch(g_steam_context_patch);
             RestoreDispatchPatch();
             RestoreFramePatch();
             RestoreIatPatch(g_lua_pcall_patch);
-            RestoreIatPatch(g_steam_context_patch);
+            RestoreIatPatch(g_lua_lnewstate_patch);
+            RestoreIatPatch(g_lua_newstate_patch);
+            RestoreIatPatch(g_lua_close_patch);
             SetCompatibility(CompatibilityState::Unsupported, ErrorCode::HookInstallFailed,
-                             "加载失败：无法安装 frame/dispatch/Lua wrapper");
+                             "加载失败：生命周期 Hook 事务安装或回滚失败");
             SetRuntimeState(RuntimeState::FailedPreActive, "Hook 安装失败");
-            return 6;
+            return 5;
         }
-        g_runtime_steam_api = std::make_unique<RuntimeSteamApi>();
-        g_runtime_callbacks = std::make_unique<RuntimeCallbacks>();
+        InterlockedExchange(&g_hooks_ready, 1);
         PublishEvent(IpcEventType::HookInstalled,
-                     "已安装 frame、dispatch、Lua pcall 与 Steam context wrapper；Start 前 0xFD 为零");
+                     "已事务安装 Lua lifecycle、frame、dispatch 与 Steam wrappers");
         SetCompatibility(CompatibilityState::WaitingForSteam, ErrorCode::None,
                          "DORMANT：等待 Steam 联机环境与 Lua Register/Start");
         SetRuntimeState(RuntimeState::Dormant,
@@ -2571,8 +2929,10 @@ extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
         InterlockedExchange(&g_shutdown_started, 0);
         return 3;
     }
-    if (g_lua_state)
+    const LuaLifecycleSnapshot lua_snapshot = g_lua_lifecycle.Snapshot();
+    if (lua_snapshot.phase != LuaLifecyclePhase::Unbound)
     {
+        g_lua_lifecycle.CloseGate();
         InterlockedExchange(&g_lua_cleanup_complete, 0);
         InterlockedExchange(&g_lua_cleanup_pending, 1);
         InterlockedOr(&g_shared->flags, IpcFlagLuaCleanupPending);
@@ -2585,6 +2945,7 @@ extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
             InterlockedExchange(&g_lua_cleanup_pending, 0);
             InterlockedAnd(&g_shared->flags,
                            static_cast<LONG>(~IpcFlagLuaCleanupPending));
+            g_lua_lifecycle.ReopenGate(lua_snapshot.root, lua_snapshot.generation);
             SetCompatibility(static_cast<CompatibilityState>(g_shared->compatibility_state),
                              ErrorCode::LuaCleanupUnsafe,
                              "卸载失败：无法在主线程清理 Lua refs",
@@ -2594,14 +2955,20 @@ extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
         }
     }
     SetRuntimeState(RuntimeState::Unloading, "正在恢复 V2 Hook 并安全卸载");
+    InterlockedExchange(&g_hooks_ready, 0);
     InterlockedExchange(&g_unloading, 1);
-    const bool lua_restored = RestoreIatPatch(g_lua_pcall_patch);
-    const bool dispatch_restored = RestoreDispatchPatch();
-    const bool frame_restored = RestoreFramePatch();
-    const bool steam_restored = RestoreIatPatch(g_steam_context_patch);
-    if (!lua_restored || !dispatch_restored || !frame_restored || !steam_restored)
+    bool hooks_restored = true;
+    hooks_restored = RestoreIatPatch(g_steam_context_patch) && hooks_restored;
+    hooks_restored = RestoreDispatchPatch() && hooks_restored;
+    hooks_restored = RestoreFramePatch() && hooks_restored;
+    hooks_restored = RestoreIatPatch(g_lua_pcall_patch) && hooks_restored;
+    hooks_restored = RestoreIatPatch(g_lua_lnewstate_patch) && hooks_restored;
+    hooks_restored = RestoreIatPatch(g_lua_newstate_patch) && hooks_restored;
+    // Keep lua_close installed until every closure-producing/consuming hook has
+    // been restored, so a concurrent VM teardown can never jump into freed code.
+    hooks_restored = RestoreIatPatch(g_lua_close_patch) && hooks_restored;
+    if (!hooks_restored)
     {
-        InterlockedExchange(&g_unloading, 0);
         SetCompatibility(static_cast<CompatibilityState>(g_shared->compatibility_state),
                          ErrorCode::ShutdownUnsafe,
                          "卸载失败：无法证明所有 Hook 已恢复",
@@ -2628,7 +2995,6 @@ extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
     }
     if (!zero_since || GetTickCount64() - zero_since < 100)
     {
-        InterlockedExchange(&g_unloading, 0);
         SetCompatibility(static_cast<CompatibilityState>(g_shared->compatibility_state),
                          ErrorCode::ShutdownUnsafe, "卸载失败：仍有 Hook 正在执行",
                          "目标字节已恢复，但 DLL 为安全起见保持加载");
@@ -2637,7 +3003,7 @@ extern "C" DWORD WINAPI IsaacSyncShutdown(void *)
     }
     InterlockedExchange(&g_unloading, 0);
     PublishEvent(IpcEventType::HookRestored,
-                 "frame/dispatch call、Lua pcall IAT 与 Steam context IAT 已恢复");
+                 "frame/dispatch、Lua lifecycle IAT 与 Steam context IAT 已恢复");
     PublishEvent(IpcEventType::SyncSummary, "1.0.2 group session summary",
                  static_cast<std::uint64_t>(g_shared->records_sent),
                  static_cast<std::uint64_t>(g_shared->records_received));

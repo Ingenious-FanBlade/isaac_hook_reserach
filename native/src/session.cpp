@@ -256,6 +256,10 @@ bool GroupSessionProtocolEngine::EndGracefully() {
     return sent;
 }
 
+bool GroupSessionProtocolEngine::AbortForLifecycleReset() {
+    return !session_bound_ || SendAbort();
+}
+
 bool GroupSessionProtocolEngine::SendHello(MessageKind kind,
                                            std::uint16_t recipient_slot,
                                            std::uint32_t online_frame) {

@@ -149,6 +149,17 @@ struct FailureEvent {
     line: usize,
 }
 
+#[derive(Clone, Copy)]
+struct LuaLifecycleEvent {
+    event_type: u32,
+    sequence: i64,
+    generation: u64,
+    root: u64,
+    kind: u16,
+    count: u16,
+    line: usize,
+}
+
 struct ParsedLog {
     path: PathBuf,
     rosters: Vec<RosterEvent>,
@@ -156,6 +167,7 @@ struct ParsedLog {
     operations: Vec<OperationEvent>,
     probe_rejections: Vec<ProbeRejection>,
     failures: Vec<FailureEvent>,
+    lua_lifecycle: Vec<LuaLifecycleEvent>,
 }
 
 pub fn analyze_pair(first: &Path, second: &Path) -> Result<AnalyzeOutcome, AnalyzeError> {
@@ -230,6 +242,9 @@ fn acceptance(message: impl Into<String>) -> AnalyzeError {
 }
 
 fn validate_group(logs: &[ParsedLog], scope: Option<AnalyzeScope>) -> Result<(), AnalyzeError> {
+    for log in logs {
+        validate_lua_lifecycle(log)?;
+    }
     if logs.iter().any(|log| {
         scope.map_or_else(
             || log.rosters.is_empty(),
@@ -302,6 +317,145 @@ fn validate_group(logs: &[ParsedLog], scope: Option<AnalyzeScope>) -> Result<(),
             session,
             scope.map(|scope| scope.through_frame),
         )?;
+    }
+    Ok(())
+}
+
+fn validate_lua_lifecycle(log: &ParsedLog) -> Result<(), AnalyzeError> {
+    let modern = log.lua_lifecycle.iter().any(|event| {
+        matches!(event.event_type, 23..=25)
+            || (matches!(event.event_type, 19 | 20)
+                && event.kind == 3
+                && event.generation != 0
+                && event.root != 0)
+    });
+    if !modern {
+        return Ok(());
+    }
+
+    let mut pending_bind: Option<(u64, u64)> = None;
+    let mut bound: Option<(u64, u64, bool)> = None;
+    let mut last_generation = 0_u64;
+    let mut bound_count = 0_usize;
+    let mut created = HashSet::<u64>::new();
+    let mut retired = HashSet::<u64>::new();
+    let mut auxiliary_closing = HashSet::<u64>::new();
+
+    let invalid = |event: &LuaLifecycleEvent, detail: &str| {
+        acceptance(format!(
+            "{}:{} 的 Lua lifecycle event #{} 无效：{detail}。",
+            log.path.display(),
+            event.line,
+            event.sequence
+        ))
+    };
+
+    for event in &log.lua_lifecycle {
+        match event.event_type {
+            19 => {
+                if event.kind != 3
+                    || event.count != 0
+                    || event.generation == 0
+                    || event.root == 0
+                    || event.generation <= last_generation
+                    || pending_bind.is_some()
+                    || bound.is_some()
+                {
+                    return Err(invalid(event, "LuaBindBegin identity/order 不合法"));
+                }
+                pending_bind = Some((event.generation, event.root));
+            }
+            20 => {
+                if event.kind != 3
+                    || event.count != 0
+                    || pending_bind != Some((event.generation, event.root))
+                    || event.generation <= last_generation
+                    || bound.is_some()
+                {
+                    return Err(invalid(event, "LuaBound 未与唯一 BindBegin 配对"));
+                }
+                if (bound_count > 0 || retired.contains(&event.root))
+                    && !created.contains(&event.root)
+                {
+                    return Err(invalid(event, "后续 bound root 缺少 LuaStateCreated"));
+                }
+                pending_bind = None;
+                bound = Some((event.generation, event.root, false));
+                last_generation = event.generation;
+                bound_count += 1;
+                retired.remove(&event.root);
+            }
+            23 => {
+                if event.generation != 0
+                    || event.root == 0
+                    || !matches!(event.kind, 1 | 2)
+                    || event.count != 0
+                    || !created.insert(event.root)
+                    || bound.is_some_and(|(_, root, _)| root == event.root)
+                    || auxiliary_closing.contains(&event.root)
+                {
+                    return Err(invalid(event, "LuaStateCreated identity/地址状态不合法"));
+                }
+            }
+            24 => match event.kind {
+                3 => {
+                    if event.count != 0
+                        || bound != Some((event.generation, event.root, false))
+                        || pending_bind.is_some()
+                    {
+                        return Err(invalid(event, "bound Closing 与当前 generation 不匹配"));
+                    }
+                    bound = Some((event.generation, event.root, true));
+                }
+                4 => {
+                    if event.generation != 0
+                        || event.root == 0
+                        || event.count != 0
+                        || !auxiliary_closing.insert(event.root)
+                        || bound.is_some_and(|(_, root, _)| root == event.root)
+                    {
+                        return Err(invalid(event, "auxiliary Closing identity/顺序不合法"));
+                    }
+                }
+                _ => return Err(invalid(event, "Closing kind 必须为 3 或 4")),
+            },
+            25 => match event.kind {
+                3 => {
+                    if event.count > 64 || bound != Some((event.generation, event.root, true)) {
+                        return Err(invalid(event, "bound Retired 未与 Closing 配对"));
+                    }
+                    bound = None;
+                    created.remove(&event.root);
+                    retired.insert(event.root);
+                }
+                4 => {
+                    if event.generation != 0
+                        || event.root == 0
+                        || event.count != 0
+                        || !auxiliary_closing.remove(&event.root)
+                    {
+                        return Err(invalid(event, "auxiliary Retired 未与 Closing 配对"));
+                    }
+                    created.remove(&event.root);
+                    retired.insert(event.root);
+                }
+                _ => return Err(invalid(event, "Retired kind 必须为 3 或 4")),
+            },
+            _ => {}
+        }
+    }
+
+    if pending_bind.is_some() {
+        return Err(acceptance(format!(
+            "{} 的 LuaBindBegin 在日志结束前没有 LuaBound。",
+            log.path.display()
+        )));
+    }
+    if bound.is_some_and(|(_, _, closing)| closing) || !auxiliary_closing.is_empty() {
+        return Err(acceptance(format!(
+            "{} 的 LuaStateClosing 在日志结束前没有 Retired。",
+            log.path.display()
+        )));
     }
     Ok(())
 }
@@ -551,6 +705,7 @@ fn parse(path: &Path, file_index: usize) -> Result<ParsedLog, AnalyzeError> {
     let mut operations = Vec::new();
     let mut probe_rejections = Vec::new();
     let mut failures = Vec::new();
+    let mut lua_lifecycle = Vec::new();
     let mut previous_sequence = 0_i64;
     for (index, line) in BufReader::new(file).lines().enumerate() {
         let line_number = index + 1;
@@ -587,6 +742,21 @@ fn parse(path: &Path, file_index: usize) -> Result<ParsedLog, AnalyzeError> {
             ))
         })?;
         let session = u64_field(&root, "sessionToken", path, line_number)?;
+        if matches!(event_type, 19 | 20 | 23 | 24 | 25) {
+            lua_lifecycle.push(LuaLifecycleEvent {
+                event_type,
+                sequence,
+                generation: u64_field(&root, "frameFirst", path, line_number)?,
+                root: u64_field(&root, "packetBytes", path, line_number)?,
+                kind: u32_field(&root, "messageKind", path, line_number)?
+                    .try_into()
+                    .map_err(|_| AnalyzeError::Input("messageKind 越界。".into()))?,
+                count: u32_field(&root, "recordCount", path, line_number)?
+                    .try_into()
+                    .map_err(|_| AnalyzeError::Input("recordCount 越界。".into()))?,
+                line: line_number,
+            });
+        }
         let online_frame = u32_field(&root, "onlineFrame", path, line_number)?;
         let sender = u32_field(&root, "senderSlot", path, line_number)?;
         let recipient = u32_field(&root, "recipientSlot", path, line_number)?;
@@ -708,6 +878,7 @@ fn parse(path: &Path, file_index: usize) -> Result<ParsedLog, AnalyzeError> {
         operations,
         probe_rejections,
         failures,
+        lua_lifecycle,
     })
 }
 
@@ -1003,6 +1174,51 @@ mod tests {
         std::fs::write(path, format!("{output}\n")).unwrap();
     }
 
+    fn prepend_lifecycle(path: &Path, specs: &[(u32, u64, u64, u32, u32)]) {
+        let input = std::fs::read_to_string(path).unwrap();
+        let existing = input
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let template = existing.first().unwrap().clone();
+        let mut values = specs
+            .iter()
+            .map(|(event_type, generation, root, kind, count)| {
+                let mut event = template.clone();
+                event["eventType"] = json!(event_type);
+                event["state"] = json!(RuntimeState::Dormant as u32);
+                event["error"] = json!(0);
+                event["sessionToken"] = json!(0);
+                event["frameFirst"] = json!(generation);
+                event["packetBytes"] = json!(root);
+                event["messageKind"] = json!(kind);
+                event["recordCount"] = json!(count);
+                event["operationFrame"] = json!(0);
+                event["senderSlot"] = json!(0);
+                event["recipientSlot"] = json!(u32::MAX);
+                event["port"] = json!(0);
+                event["opcode"] = json!(0);
+                event["payloadKind"] = json!(0);
+                event["payloadBits"] = json!("0000000000000000");
+                event["payload"] = Value::Null;
+                event["message"] = json!("lua lifecycle fixture");
+                event
+            })
+            .collect::<Vec<_>>();
+        values.extend(existing);
+        for (index, value) in values.iter_mut().enumerate() {
+            let sequence = i64::try_from(index + 1).unwrap();
+            value["sequence"] = json!(sequence);
+            value["qpc"] = json!(sequence * 10);
+        }
+        let output = values
+            .into_iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(path, format!("{output}\n")).unwrap();
+    }
+
     #[test]
     fn passing_groups_and_pair_alias_are_accepted() {
         for peers in 2..=4 {
@@ -1014,6 +1230,62 @@ mod tests {
                 assert_eq!(analyze_pair(&paths[0], &paths[1]).unwrap(), result);
             }
         }
+    }
+
+    #[test]
+    fn lua_lifecycle_generations_are_strict_and_legacy_bind_events_remain_compatible() {
+        const VALID: &[(u32, u64, u64, u32, u32)] = &[
+            (19, 1, 0x1000, 3, 0),
+            (20, 1, 0x1000, 3, 0),
+            (24, 1, 0x1000, 3, 0),
+            (25, 1, 0x1000, 3, 2),
+            (23, 0, 0x1000, 1, 0),
+            (19, 2, 0x1000, 3, 0),
+            (20, 2, 0x1000, 3, 0),
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_passing_group(temp.path(), 2).unwrap();
+        for path in &paths {
+            prepend_lifecycle(path, VALID);
+        }
+        analyze_group(&paths).unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_passing_group(temp.path(), 2).unwrap();
+        for path in &paths {
+            prepend_lifecycle(path, &[(19, 0, 0, 0, 0), (20, 0, 0, 0, 0)]);
+        }
+        analyze_group(&paths).unwrap();
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_passing_group(temp.path(), 2).unwrap();
+        for path in &paths {
+            prepend_lifecycle(path, VALID);
+        }
+        mutate_first(
+            &paths[0],
+            |root| root["eventType"] == 20 && root["frameFirst"] == 2,
+            |root| root["frameFirst"] = json!(1),
+        );
+        assert!(matches!(
+            analyze_group(&paths),
+            Err(AnalyzeError::Acceptance(_))
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_passing_group(temp.path(), 2).unwrap();
+        for path in &paths {
+            prepend_lifecycle(path, VALID);
+        }
+        mutate_first(
+            &paths[0],
+            |root| root["eventType"] == 25,
+            |root| root["packetBytes"] = json!(0x2000),
+        );
+        assert!(matches!(
+            analyze_group(&paths),
+            Err(AnalyzeError::Acceptance(_))
+        ));
     }
 
     #[test]

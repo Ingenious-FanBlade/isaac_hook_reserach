@@ -116,6 +116,7 @@ Isaac.Sync.Send(port, opcode, payload)          -- targetFrame | nil, error
 
 - [正式同步协议](docs/custom-sync-design.md)
 - [Lua API 参考](docs/isaac-sync-lua-api.md)
+- [Lua State 生命周期修复设计（1.0.3 Proposed，尚未实现）](docs/lua-state-lifecycle-design.md)
 - [IssacOnlineSync 设计](docs/issac-online-sync-design.md)
 - [运行时逆向证据](docs/custom-sync-runtime-analysis.md)
 - [完整研究记录](docs/isaac-hook-research.md)

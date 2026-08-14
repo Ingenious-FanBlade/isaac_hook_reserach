@@ -1170,6 +1170,50 @@ mod tests {
     }
 
     #[test]
+    fn lua_lifecycle_event_reuses_abi5_identity_fields() {
+        let pid = std::process::id().wrapping_add(50_007);
+        let mapping = IpcMapping::create(pid).unwrap();
+        let offset = IpcLayout::EVENT_OFFSET;
+        mapping
+            .region
+            .write(offset + 16, 25_u32.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 56, 7_u64.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 64, 0x1234_u64.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 76, 3_u16.to_le_bytes())
+            .unwrap();
+        mapping
+            .region
+            .write(offset + 78, 2_u16.to_le_bytes())
+            .unwrap();
+        mapping.region.write(offset, 1_i64.to_le_bytes()).unwrap();
+        mapping.region.write(40, 1_i64.to_le_bytes()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let mut session = mapping.into_session(temp.path()).unwrap();
+        let log_path = session.log_path().to_path_buf();
+        let events = session.drain_events().unwrap();
+        assert_eq!(events[0].event_type, 25);
+        assert_eq!(events[0].value0, 7);
+        assert_eq!(events[0].value1, 0x1234);
+        assert_eq!(events[0].kind, 3);
+        assert_eq!(events[0].count, 2);
+        let root: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(log_path).unwrap().trim()).unwrap();
+        assert_eq!(root["frameFirst"], 7);
+        assert_eq!(root["packetBytes"], 0x1234);
+        assert_eq!(root["messageKind"], 3);
+        assert_eq!(root["recordCount"], 2);
+    }
+
+    #[test]
     fn nonzero_typed_payload_reserved_fields_are_rejected() {
         let snapshot_pid = std::process::id().wrapping_add(50_005);
         let snapshot_mapping = IpcMapping::create(snapshot_pid).unwrap();

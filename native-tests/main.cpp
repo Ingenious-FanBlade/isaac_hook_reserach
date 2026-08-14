@@ -7,6 +7,7 @@
 #include "isaac_sync/runtime_lua.hpp"
 #include "isaac_sync/runtime_roster.hpp"
 #include "isaac_sync/runtime_steam.hpp"
+#include "isaac_sync/runtime_target.hpp"
 #include "isaac_sync/session.hpp"
 #include "isaac_sync/steam_transport.hpp"
 
@@ -267,6 +268,42 @@ void __cdecl MockLuaPushNumber(void* state, double value) {
     mock->pushed_number_value = value;
 }
 
+struct MockCanonicalLuaState {
+    int top = 3;
+    bool stack_available = true;
+    bool main_thread_value = true;
+    void* canonical_root = nullptr;
+    std::uint32_t settop_calls = 0;
+};
+
+int __cdecl MockCanonicalCheckStack(void* state, int) {
+    return static_cast<MockCanonicalLuaState*>(state)->stack_available ? 1 : 0;
+}
+
+int __cdecl MockCanonicalGetTop(void* state) {
+    return static_cast<MockCanonicalLuaState*>(state)->top;
+}
+
+void __cdecl MockCanonicalSetTop(void* state, int top) {
+    auto* mock = static_cast<MockCanonicalLuaState*>(state);
+    mock->top = top;
+    ++mock->settop_calls;
+}
+
+int __cdecl MockCanonicalRawGetI(void* state, int, std::int64_t) {
+    auto* mock = static_cast<MockCanonicalLuaState*>(state);
+    ++mock->top;
+    return mock->main_thread_value ? 8 : 0;
+}
+
+int __cdecl MockCanonicalType(void* state, int) {
+    return static_cast<MockCanonicalLuaState*>(state)->main_thread_value ? 8 : 0;
+}
+
+void* __cdecl MockCanonicalToThread(void* state, int) {
+    return static_cast<MockCanonicalLuaState*>(state)->canonical_root;
+}
+
 struct MockSteamApi final : ISteamNetworking006Api {
     struct Incoming { std::uint64_t remote = 0; PacketBuffer packet{}; };
     std::deque<Incoming> incoming;
@@ -343,6 +380,26 @@ void TestPublicationAndRuntimeModules() {
                                             call.data() + 7, patch, &original));
     CHECK(original == call.data() + 5);
     CHECK(runtime::RestoreRelativeCallPatch(patch));
+
+    std::array<std::uint8_t, 8> owned_call{{0xE8, 0, 0, 0, 0, 0xCC, 0xCC, 0xCC}};
+    runtime::CallPatch owned_patch{};
+    original = nullptr;
+    CHECK(runtime::InstallRelativeCallPatch(owned_call.data(), expected.data(), expected.size(),
+                                            owned_call.data() + 7, owned_patch, &original));
+    *reinterpret_cast<std::int32_t*>(owned_call.data() + 1) ^= 1;
+    CHECK(!runtime::RestoreRelativeCallPatch(owned_patch));
+    *reinterpret_cast<std::int32_t*>(owned_call.data() + 1) =
+        owned_patch.replacement_displacement;
+    CHECK(runtime::RestoreRelativeCallPatch(owned_patch));
+
+    std::array<std::uint8_t, 6> iat_call{{0xFF, 0x15, 0, 0, 0, 0}};
+    void* imported_function = reinterpret_cast<void*>(&PublicationOriginal);
+    void** iat_slot = &imported_function;
+    static_assert(sizeof(iat_slot) == 4);
+    std::memcpy(iat_call.data() + 2, &iat_slot, sizeof(iat_slot));
+    CHECK(runtime::ValidateIatCallsite(iat_call.data(), iat_slot));
+    iat_call[1] = 0x14;
+    CHECK(!runtime::ValidateIatCallsite(iat_call.data(), iat_slot));
 
     const auto dirty_false = reinterpret_cast<runtime::FrameUpdateFn>(&DirtyFalseFrameUpdate);
     const auto dirty_true = reinterpret_cast<runtime::FrameUpdateFn>(&DirtyTrueFrameUpdate);
@@ -443,6 +500,87 @@ void TestLuaNumericAdapter() {
     state.number = false;
     CHECK(runtime::ReadLuaNumericPayload(adapter, &state, 1, 0x1201, 2, operation) ==
           runtime::LuaNumericResult::NotNumber);
+}
+
+void TestLuaCanonicalRootAndLifecycle() {
+    runtime::LuaAdapter adapter{};
+    adapter.checkstack = &MockCanonicalCheckStack;
+    adapter.gettop = &MockCanonicalGetTop;
+    adapter.settop = &MockCanonicalSetTop;
+    adapter.rawgeti = &MockCanonicalRawGetI;
+    adapter.type = &MockCanonicalType;
+    adapter.tothread = &MockCanonicalToThread;
+
+    int root_storage = 0;
+    MockCanonicalLuaState root_state{};
+    root_state.canonical_root = &root_storage;
+    MockCanonicalLuaState coroutine_state{};
+    coroutine_state.canonical_root = &root_storage;
+    void* root = nullptr;
+    CHECK(runtime::ResolveCanonicalLuaRoot(adapter, &root_state, root) ==
+          runtime::CanonicalLuaRootResult::Success);
+    CHECK(root == &root_storage && root_state.top == 3 && root_state.settop_calls == 1);
+    root = nullptr;
+    CHECK(runtime::ResolveCanonicalLuaRoot(adapter, &coroutine_state, root) ==
+          runtime::CanonicalLuaRootResult::Success);
+    CHECK(root == &root_storage && coroutine_state.top == 3);
+
+    coroutine_state.stack_available = false;
+    CHECK(runtime::ResolveCanonicalLuaRoot(adapter, &coroutine_state, root) ==
+          runtime::CanonicalLuaRootResult::StackUnavailable);
+    CHECK(root == nullptr && coroutine_state.top == 3);
+    coroutine_state.stack_available = true;
+    coroutine_state.main_thread_value = false;
+    CHECK(runtime::ResolveCanonicalLuaRoot(adapter, &coroutine_state, root) ==
+          runtime::CanonicalLuaRootResult::MainThreadMissing);
+    CHECK(root == nullptr && coroutine_state.top == 3);
+
+    runtime::LuaLifecycleTracker lifecycle;
+    int other_root_storage = 0;
+    auto decision = lifecycle.PrepareBinding(&root_storage);
+    CHECK(decision.disposition == runtime::LuaBindingDisposition::Bind &&
+          decision.generation == 1);
+    CHECK(lifecycle.CommitBinding(&root_storage, decision.generation));
+    CHECK(lifecycle.IsBoundCall(&root_storage, 1));
+    CHECK(lifecycle.PrepareBinding(&root_storage).disposition ==
+          runtime::LuaBindingDisposition::AlreadyBound);
+    CHECK(lifecycle.PrepareBinding(&other_root_storage).disposition ==
+          runtime::LuaBindingDisposition::DifferentRoot);
+    CHECK(lifecycle.LatchUnexpectedRoot(&other_root_storage));
+    CHECK(!lifecycle.LatchUnexpectedRoot(&other_root_storage));
+    CHECK(!lifecycle.IsBoundCall(&root_storage, 1));
+    CHECK(!lifecycle.ReopenGate(&root_storage, 1));
+
+    runtime::LuaLifecycleSnapshot closing{};
+    CHECK(lifecycle.BeginClose(&root_storage, closing) ==
+          runtime::LuaCloseDisposition::BoundOwner);
+    CHECK(closing.generation == 1 && closing.root == &root_storage);
+    runtime::LuaLifecycleSnapshot reentrant{};
+    CHECK(lifecycle.BeginClose(&root_storage, reentrant) ==
+          runtime::LuaCloseDisposition::BoundReentrant);
+    CHECK(lifecycle.PrepareBinding(&other_root_storage).disposition ==
+          runtime::LuaBindingDisposition::Closing);
+    CHECK(lifecycle.UnregisterClosingRoot(&root_storage, 1));
+    CHECK(lifecycle.CompleteClose(&root_storage, 1));
+    CHECK(lifecycle.Snapshot().phase == runtime::LuaLifecyclePhase::Unbound);
+
+    decision = lifecycle.PrepareBinding(&root_storage);
+    CHECK(decision.generation == 2);
+    // An abandoned transaction must not consume a generation.
+    CHECK(lifecycle.PrepareBinding(&root_storage).generation == 2);
+    CHECK(lifecycle.CommitBinding(&root_storage, 2));
+    lifecycle.CloseGate();
+    CHECK(lifecycle.ReopenGate(&root_storage, 2));
+    CHECK(lifecycle.CompleteShutdownCleanup(&root_storage, 2));
+
+    runtime::LuaLifecycleTracker exhausted(UINT64_MAX);
+    CHECK(exhausted.PrepareBinding(&root_storage).disposition ==
+          runtime::LuaBindingDisposition::GenerationExhausted);
+    runtime::LuaLifecycleSnapshot auxiliary{};
+    CHECK(exhausted.BeginClose(nullptr, auxiliary) ==
+          runtime::LuaCloseDisposition::NullState);
+    CHECK(exhausted.BeginClose(&root_storage, auxiliary) ==
+          runtime::LuaCloseDisposition::Auxiliary);
 }
 
 void TestManifestStartGate() {
@@ -1049,6 +1187,42 @@ void TestGroupMismatchEarlyRecordAndFanoutRetry() {
     }
 }
 
+void TestLifecycleControlPackets() {
+    {
+        MemoryNetwork network;
+        auto endpoints = MakeEndpoints(network, 2);
+        StartWarmup(network, endpoints);
+        CompleteActivation(network, endpoints);
+        CHECK(network.pending.empty());
+        CHECK(endpoints[0]->engine.AbortForLifecycleReset());
+        CHECK(endpoints[0]->engine.AbortForLifecycleReset());
+        CHECK(network.pending.size() == 1);
+        const auto& packet = network.pending.front().packet;
+        CHECK(packet.size >= sizeof(SidecarHeaderV1));
+        const auto* header = reinterpret_cast<const SidecarHeaderV1*>(packet.bytes.data());
+        CHECK(header->kind == static_cast<std::uint8_t>(MessageKind::Abort));
+    }
+    {
+        MemoryNetwork network;
+        auto endpoints = MakeEndpoints(network, 2);
+        StartWarmup(network, endpoints);
+        CHECK(network.pending.empty());
+        CHECK(endpoints[0]->engine.EndGracefully());
+        CHECK(endpoints[0]->engine.EndGracefully());
+        CHECK(network.pending.size() == 1);
+        const auto& packet = network.pending.front().packet;
+        const auto* header = reinterpret_cast<const SidecarHeaderV1*>(packet.bytes.data());
+        CHECK(header->kind == static_cast<std::uint8_t>(MessageKind::Goodbye));
+    }
+    {
+        MemoryNetwork network;
+        Endpoint dormant(network, 0, 2);
+        CHECK(dormant.engine.AbortForLifecycleReset());
+        CHECK(dormant.engine.EndGracefully());
+        CHECK(network.pending.empty());
+    }
+}
+
 void TestMeshTransportAndTombstone() {
     const SessionId session = TestSession();
     std::array<std::uint64_t, kMaximumPeerCount> ids{{10,20,30,0}};
@@ -1102,12 +1276,19 @@ void TestIpcV5Contract() {
     static_assert(static_cast<LONG>(ErrorCode::ManifestDerivedPortCollision) == 315);
     static_assert(static_cast<LONG>(ErrorCode::FramePayloadInvalid) == 316);
     static_assert(static_cast<std::uint32_t>(IpcEventType::SyncOriginalDispatchCompleted) == 53);
+    static_assert(static_cast<std::uint32_t>(IpcEventType::LuaStateCreated) == 23);
+    static_assert(static_cast<std::uint32_t>(IpcEventType::LuaStateClosing) == 24);
+    static_assert(static_cast<std::uint32_t>(IpcEventType::LuaStateRetired) == 25);
     const IpcEventV5 event{};
     CHECK(event.payload_kind == 0 && event.reserved_typed_payload == 0 &&
           event.payload_bits == 0);
     wchar_t mapping[64]{};
     BuildIpcMappingName(1234, mapping);
     CHECK(std::wstring(mapping) == L"Local\\IsaacSync.1.0.2.1234");
+    CHECK(std::string(runtime::kImplementationRevision) ==
+          "typed-payload-derived-port-v5-lua-generation-r2");
+    CHECK(HashText(runtime::kImplementationRevision) !=
+          HashText("typed-payload-derived-port-v5-r1"));
 }
 
 } // namespace
@@ -1115,6 +1296,7 @@ void TestIpcV5Contract() {
 int main() {
     TestPublicationAndRuntimeModules();
     TestLuaNumericAdapter();
+    TestLuaCanonicalRootAndLifecycle();
     TestManifestStartGate();
     TestHashesManifestRosterAndTokens();
     TestProtocolV5AndLegacyGoldenVectors();
@@ -1125,6 +1307,7 @@ int main() {
     TestDispatcherForAllPeerCounts();
     TestGroupHandshakeAndCommittedTraffic();
     TestGroupMismatchEarlyRecordAndFanoutRetry();
+    TestLifecycleControlPackets();
     TestMeshTransportAndTombstone();
     TestIpcV5Contract();
     std::cout << "Isaac Sync 1.0.2 native tests passed\n"

@@ -101,6 +101,7 @@ public:
                           const CustomFrameOpV2* records, std::uint16_t count,
                           bool sender_committed);
     bool EndGracefully();
+    bool AbortForLifecycleReset();
     bool Tick(std::uint32_t local_online_frame, std::uint64_t now_ms);
     bool FailExternal(ErrorCode code, const char* text);
     void Reset();

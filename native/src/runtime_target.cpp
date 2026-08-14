@@ -1,4 +1,5 @@
 #include "isaac_sync/runtime_target.hpp"
+#include "isaac_sync/runtime_hooks.hpp"
 #include "isaac_sync/version.hpp"
 
 #include <cstring>
@@ -71,6 +72,10 @@ bool ValidateCriticalSites(const std::uint8_t* main_base)
         kDispatchCallRva < 4 ||
         !IsImageRangeValid(main_base, kDispatchCallRva - 4, kDispatchFeature.size()) ||
         !IsImageRangeValid(main_base, kLuaRegistrationRva, kLuaRegistrationFeature.size()) ||
+        !IsImageRangeValid(main_base, kLuaNewstateCallRva, 6) ||
+        !IsImageRangeValid(main_base, kLuaLNewstateCallRva, 6) ||
+        !IsImageRangeValid(main_base, kLuaCloseCallRva, 6) ||
+        !IsImageRangeValid(main_base, kLuaSimulationPcallCallRva, 6) ||
         !IsImageRangeValid(main_base, kManagerPointerRva, sizeof(void*)) ||
         !IsImageRangeValid(main_base, kSteamNetworkingContextRva, sizeof(void*)) ||
         !IsImageRangeValid(main_base, kNetworkBackendObjectRva, sizeof(void*)))
@@ -85,7 +90,16 @@ bool ValidateCriticalSites(const std::uint8_t* main_base)
     {
         descriptor_matches = false;
     }
-    return descriptor_matches &&
+    HMODULE module = reinterpret_cast<HMODULE>(const_cast<std::uint8_t*>(main_base));
+    void** const newstate_slot = FindIatSlot(module, "lua_newstate");
+    void** const lnewstate_slot = FindIatSlot(module, "luaL_newstate");
+    void** const close_slot = FindIatSlot(module, "lua_close");
+    void** const pcallk_slot = FindIatSlot(module, "lua_pcallk");
+    return descriptor_matches && newstate_slot && lnewstate_slot && close_slot && pcallk_slot &&
+           ValidateIatCallsite(main_base + kLuaNewstateCallRva, newstate_slot) &&
+           ValidateIatCallsite(main_base + kLuaLNewstateCallRva, lnewstate_slot) &&
+           ValidateIatCallsite(main_base + kLuaCloseCallRva, close_slot) &&
+           ValidateIatCallsite(main_base + kLuaSimulationPcallCallRva, pcallk_slot) &&
            std::memcmp(main_base + kFrameCallRva, kFrameCallBytes.data(),
                        kFrameCallBytes.size()) == 0 &&
            std::memcmp(main_base + kDispatchCallRva - 4, kDispatchFeature.data(),
@@ -156,11 +170,12 @@ bool ComputeBuildFingerprint(Hash256& output)
     AppendU32(bytes, kRequiredCapabilities);
     constexpr char product[] = "IsaacSync-" ISAAC_SYNC_PRODUCT_VERSION;
     bytes.insert(bytes.end(), product, product + sizeof(product) - 1);
-    constexpr char implementation_revision[] = "typed-payload-derived-port-v5-r1";
-    bytes.insert(bytes.end(), implementation_revision,
-                 implementation_revision + sizeof(implementation_revision) - 1);
+    bytes.insert(bytes.end(), kImplementationRevision,
+                 kImplementationRevision + sizeof(kImplementationRevision) - 1);
     constexpr std::uint32_t critical_rvas[] = {
-        kFrameCallRva, kDispatchCallRva, kLuaRegistrationRva, kManagerPointerRva,
+        kFrameCallRva, kDispatchCallRva, kLuaRegistrationRva,
+        kLuaNewstateCallRva, kLuaLNewstateCallRva, kLuaCloseCallRva,
+        kLuaSimulationPcallCallRva, kLuaSimulationPcallReturnRva, kManagerPointerRva,
         kSteamNetworkingContextRva, kSteamNetworkingContextInitRva,
         kNetworkBackendObjectRva, kSteamBackendVtableRva,
     };

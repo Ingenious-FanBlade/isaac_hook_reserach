@@ -47,8 +47,10 @@ bool InstallRelativeCallPatch(std::uint8_t* call, const std::uint8_t* expected,
                               CallPatch& patch, void* volatile* published_original);
 bool RestoreRelativeCallPatch(CallPatch& patch);
 
+void** FindIatSlot(HMODULE module, const char* name);
+bool ValidateIatCallsite(const std::uint8_t* call, void** expected_slot);
 bool InstallIatPatch(HMODULE module, const char* name, void* replacement, IatPatch& patch,
-                     void* volatile* published_original);
+                     void* volatile* published_original, void* expected_original = nullptr);
 bool RestoreIatPatch(IatPatch& patch);
 
 } // namespace isaac_sync::runtime
