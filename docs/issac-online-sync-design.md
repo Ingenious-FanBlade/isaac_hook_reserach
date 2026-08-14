@@ -142,6 +142,21 @@ Native mapping 的所有权属于目标进程内 DLL；注入器只打开和读�
 }
 ```
 
+### 日志导出
+
+主窗口顶部提供“导出日志”按钮，并通过系统保存对话框生成带时间戳的 ZIP。压缩包固定
+包含 `<app-dir>/logs` 下全部 `.log`、`.jsonl` 与用户 Documents 目录下
+`My Games/Binding of Isaac Repentance+/log.txt`：
+
+```text
+injector/<injector-log-name>
+game/log.txt
+```
+
+游戏日志缺失或注入器没有可用日志时导出失败，不生成不完整的结果。压缩包先写入目标
+目录的临时文件，全部输入复制并同步成功后再原子替换用户确认的目标文件。导出过程在
+后台执行，按钮暂时禁用，扫描和 IPC polling 不暂停。
+
 `--analyze-group` 接受同一 session 的 2–4 份日志，验证：
 
 - protocol/ABI、endpoint 和 session 唯一性；
@@ -181,6 +196,7 @@ T0 调查构建新增 `SyncOriginalDispatchCompleted = 53`：当前 frame 至少
 - peer/slot/roster、frame、packet、dispatch 和 rejection 统计；
 - 最后一次 typed dispatch 的 kind、可读值与精确 bits；
 - 最近错误与日志路径。
+- 日志导出按钮及导出进度、成功或失败状态。
 
 界面不提供 DLL 浏览、手工 port、Start、Send、payload 或 roster 编辑。DLL、Helper 和主程序必须来自同一 `out/1.0.2/<Configuration>` 目录。
 
@@ -222,6 +238,7 @@ IssacOnlineSync.exe --analyze-desync-root <directory> [--sync-log-dir <directory
 ## 测试门禁
 
 - Cargo fmt、x64/i686 clippy 和全部 Rust tests。
+- 日志导出 ZIP 内容、扩展名处理、缺失输入与原子落盘测试。
 - 联机 Mod 纯字节状态、partial 补齐、唯一特征、Steam VDF/manifest 定位、备份轮换和原子替换 fixture。
 - `IssacOnlineSync.exe --self-test`。
 - Win32 fixture：真实 LoadLibrary、typed `IS10` mapping、异构 mapping 隔离、安全卸载和多 host 清理。
