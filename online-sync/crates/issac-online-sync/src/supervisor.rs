@@ -46,6 +46,7 @@ pub struct Supervisor {
     commands: mpsc::Sender<Command>,
     stopping: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    logs: PathBuf,
     handle: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -116,6 +117,7 @@ impl Supervisor {
         let thread_model = Arc::clone(&model);
         let thread_stopping = Arc::clone(&stopping);
         let thread_paused = Arc::clone(&paused);
+        let thread_logs = logs.clone();
         let handle = thread::Builder::new()
             .name("issac-online-sync-supervisor".into())
             .spawn(move || {
@@ -125,7 +127,7 @@ impl Supervisor {
                     thread_stopping,
                     thread_paused,
                     dll_path,
-                    logs,
+                    thread_logs,
                     diagnostic_log,
                 );
             })?;
@@ -134,6 +136,7 @@ impl Supervisor {
             commands: command_tx,
             stopping,
             paused,
+            logs,
             handle: Arc::new(Mutex::new(Some(handle))),
         })
     }
@@ -172,6 +175,10 @@ impl Supervisor {
                         .is_some()
             })
             .count()
+    }
+
+    pub fn logs_directory(&self) -> PathBuf {
+        self.logs.clone()
     }
 
     pub fn set_paused(&self, paused: bool) {

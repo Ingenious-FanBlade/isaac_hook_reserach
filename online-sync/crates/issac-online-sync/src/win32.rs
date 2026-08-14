@@ -9,6 +9,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, FILETIME, GetLastError, HANDLE, HWND,
 };
 use windows::Win32::Storage::FileSystem::{REPLACEFILE_WRITE_THROUGH, ReplaceFileW};
+use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
@@ -23,6 +24,7 @@ use windows::Win32::System::Threading::{
     CreateMutexW, GetProcessTimes, IsWow64Process, IsWow64Process2, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
 use windows::Win32::UI::WindowsAndMessaging::{
     IsIconic, IsWindowVisible, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MB_YESNO,
     MessageBoxW, SW_RESTORE, SetForegroundWindow, ShowWindow,
@@ -64,6 +66,16 @@ pub fn acquire_single_instance() -> Result<Option<OwnedHandle>> {
 
 pub fn attach_parent_console() {
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+pub fn documents_directory() -> Result<PathBuf> {
+    let raw = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) }
+        .context("无法定位 Documents 目录")?;
+    let path = unsafe { raw.to_string() };
+    unsafe { CoTaskMemFree(Some(raw.0 as *const std::ffi::c_void)) };
+    Ok(PathBuf::from(
+        path.context("Documents 目录不是有效的 UTF-16")?,
+    ))
 }
 
 pub fn discover_targets() -> Result<Vec<DiscoveredProcess>> {

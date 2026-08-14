@@ -15,7 +15,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::online_mod::{self, EnableOutcome, PatchState};
 use crate::supervisor::{ModelSnapshot, Supervisor, TargetView};
-use crate::win32;
+use crate::{log_export, win32};
 
 const TITLE: &str = concat!("IssacOnlineSync ", env!("CARGO_PKG_VERSION"));
 const NOTIFICATION_PREFIX: &str = "issac-online-sync-injected-";
@@ -48,7 +48,18 @@ struct Dashboard {
     root_focus: FocusHandle,
     unload_focus: FocusHandle,
     retry_focus: FocusHandle,
+    export_focus: FocusHandle,
+    exporting_logs: bool,
     _ticker: Task<()>,
+}
+
+enum ExportOutcome {
+    Cancelled,
+    Exported {
+        path: std::path::PathBuf,
+        summary: log_export::ExportSummary,
+    },
+    Failed(String),
 }
 
 impl Dashboard {
@@ -57,6 +68,7 @@ impl Dashboard {
         let root_focus = cx.focus_handle();
         let unload_focus = cx.focus_handle().tab_index(100).tab_stop(true);
         let retry_focus = cx.focus_handle().tab_index(101).tab_stop(true);
+        let export_focus = cx.focus_handle().tab_index(102).tab_stop(true);
         window.focus(&root_focus, cx);
         let ticker = cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -82,6 +94,8 @@ impl Dashboard {
             root_focus,
             unload_focus,
             retry_focus,
+            export_focus,
+            exporting_logs: false,
             _ticker: ticker,
         }
     }
@@ -139,6 +153,65 @@ impl Dashboard {
 
     fn focus_previous(&mut self, _: &FocusPrevious, window: &mut Window, cx: &mut Context<Self>) {
         window.focus_prev(cx);
+    }
+
+    fn start_log_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting_logs {
+            return;
+        }
+        let documents = match win32::documents_directory() {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = format!("导出日志失败：{error:#}").into();
+                cx.notify();
+                return;
+            }
+        };
+        let game_log = documents.join(log_export::GAME_LOG_RELATIVE_PATH);
+        let injector_logs = self.supervisor.logs_directory();
+        let suggested_name = log_export::default_bundle_name();
+        let save_dialog = cx.prompt_for_new_path(&documents, Some(&suggested_name));
+        self.exporting_logs = true;
+        self.status = "请选择日志包保存位置…".into();
+        cx.notify();
+
+        let export = cx.background_spawn(async move {
+            match save_dialog.await {
+                Ok(Ok(Some(path))) => {
+                    let path = log_export::with_zip_extension(path);
+                    match log_export::create_log_bundle(&path, &injector_logs, &game_log) {
+                        Ok(summary) => ExportOutcome::Exported { path, summary },
+                        Err(error) => ExportOutcome::Failed(format!("{error:#}")),
+                    }
+                }
+                Ok(Ok(None)) => ExportOutcome::Cancelled,
+                Ok(Err(error)) => ExportOutcome::Failed(format!("无法打开保存对话框：{error:#}")),
+                Err(_) => ExportOutcome::Failed("保存对话框意外关闭".into()),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = export.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.exporting_logs = false;
+                this.status = match outcome {
+                    ExportOutcome::Cancelled => "已取消导出日志".into(),
+                    ExportOutcome::Exported { path, summary } => {
+                        let name = path.file_name().map_or_else(
+                            || "日志包".to_owned(),
+                            |name| name.to_string_lossy().into_owned(),
+                        );
+                        format!(
+                            "已导出 {} 份注入器日志和游戏 log.txt：{name}",
+                            summary.injector_log_count
+                        )
+                        .into()
+                    }
+                    ExportOutcome::Failed(error) => format!("导出日志失败：{error}").into(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -225,6 +298,27 @@ impl Render for Dashboard {
         let content = selected.as_ref().map_or_else(render_empty_state, |target| {
             render_target_content(self, target)
         });
+        let export_enabled = !self.exporting_logs;
+        let export_button = action_button(
+            "export-logs",
+            if self.exporting_logs {
+                "正在导出…"
+            } else {
+                "导出日志"
+            },
+            false,
+            export_enabled,
+        )
+        .track_focus(&self.export_focus)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.start_log_export(window, cx);
+        }))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if is_activation_key(&event.keystroke.key) {
+                this.start_log_export(window, cx);
+                cx.stop_propagation();
+            }
+        }));
 
         div()
             .id("dashboard")
@@ -267,19 +361,26 @@ impl Render for Dashboard {
                     )
                     .child(
                         div()
-                            .px_3()
-                            .py_2()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(SIGNAL))
-                            .font_family(MONO_FONT)
-                            .text_xs()
-                            .text_color(rgb(SIGNAL))
-                            .child(format!(
-                                "PROTO 5  /  ABI {}  /  IS10  /  {:08x}",
-                                IpcLayout::ABI_VERSION,
-                                IpcLayout::MAGIC
-                            )),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(export_button)
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(rgb(SIGNAL))
+                                    .font_family(MONO_FONT)
+                                    .text_xs()
+                                    .text_color(rgb(SIGNAL))
+                                    .child(format!(
+                                        "PROTO 5  /  ABI {}  /  IS10  /  {:08x}",
+                                        IpcLayout::ABI_VERSION,
+                                        IpcLayout::MAGIC
+                                    )),
+                            ),
                     ),
             )
             .child(
