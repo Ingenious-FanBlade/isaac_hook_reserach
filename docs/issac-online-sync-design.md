@@ -1,8 +1,8 @@
-# IssacOnlineSync 1.0.2 设计
+# IssacOnlineSync 1.0.3 设计
 
 ## 目标与公开名称
 
-`IssacOnlineSync` 是 Isaac Sync 1.0.2 的 Rust/GPUI 自动注入器。`Issac` 拼写是固定的公开产品名称，不自动改为 `IsaacOnlineSync`。
+`IssacOnlineSync` 是 Isaac Sync 1.0.3 的 Rust/GPUI 自动注入器。`Issac` 拼写是固定的公开产品名称，不自动改为 `IsaacOnlineSync`。
 
 | 组件 | 名称与架构 |
 | --- | --- |
@@ -13,7 +13,7 @@
 | Rust Helper 包 | `issac-online-sync-helper` |
 | Rust 共享包 | `issac-online-sync-core` |
 
-三个本地 Cargo package 的版本均继承 workspace `1.0.2`。根 `VERSION`、Cargo package version、MSBuild 输出路径和运行时产品身份必须一致。
+三个本地 Cargo package 的版本均继承 workspace `1.0.3`。根 `VERSION` 是产品版本唯一来源，版本工具同步 Cargo package 镜像；MSBuild 输出路径和运行时产品身份必须与其一致。
 
 ## 总体架构
 
@@ -35,7 +35,7 @@ IssacOnlineSync.Helper.x86.exe
        │
        ▼
 IsaacSync.Native.dll
-└─ Local\IsaacSync.1.0.2.<pid>
+└─ Local\IsaacSync.1.0.3.<pid>
 ```
 
 `issac-online-sync-core` 不依赖 GPUI，负责 PE 校验、Helper 私有协议、IPC ABI、typed payload、状态模型、JSONL 和 analyzer。主包只拥有 UI、进程扫描、Supervisor 与 CLI。Helper 包不创建 GUI、不写业务日志，也不持有跨请求状态。
@@ -63,9 +63,9 @@ Monitoring -> Exited | Unloading -> Suppressed
 
 1. 验证目标仍存活且创建时间未改变。
 2. 检查 PE machine、目标路径和已加载模块。
-3. 若已加载 `IsaacSync.Native.dll`，直接尝试连接 1.0.2 IPC。
+3. 若已加载 `IsaacSync.Native.dll`，直接尝试连接 1.0.3 IPC。
 4. 若未加载，通过同目录 x86 Helper 注入固定 DLL。
-5. 等待 `Local\IsaacSync.1.0.2.<pid>` 并验证 magic、ABI、size 和 PID。
+5. 等待 `Local\IsaacSync.1.0.3.<pid>` 并验证 magic、ABI、size 和 PID。
 6. 进入 monitoring，周期读取 snapshot/event 并写 JSONL。
 
 目标退出、PID 复用、DLL/IPC 不匹配和永久兼容错误必须清除当前监控状态。普通扫描失败使用有界退避；用户请求安全卸载后，该进程在本次生命周期内进入 suppressed，不能被扫描器立即重新注入。
@@ -108,13 +108,13 @@ Helper 必须验证：
 
 ## IPC ABI 5
 
-1.0.2 IPC 常量：
+1.0.3 IPC 常量：
 
 | 字段 | 值 |
 | --- | --- |
 | magic | `IS10` / `0x30315349` |
 | ABI | `5` |
-| mapping | `Local\\IsaacSync.1.0.2.<pid>` |
+| mapping | `Local\\IsaacSync.1.0.3.<pid>` |
 | mapping size | `1,967,200` |
 | event offset | `1,120` |
 | event size | `240` |
@@ -129,7 +129,7 @@ Native mapping 的所有权属于目标进程内 DLL；注入器只打开和读�
 每个目标进程写独立文件：
 
 ```text
-<app-dir>/logs/isaac-sync-1.0.2-<pid>-<timestamp>.jsonl
+<app-dir>/logs/isaac-sync-1.0.3-<pid>-<timestamp>.jsonl
 ```
 
 每条记录包含 endpoint/session、event sequence、runtime state、error code、frame、sender/recipient slot、port/opcode，以及：
@@ -187,7 +187,7 @@ T0 调查构建新增 `SyncOriginalDispatchCompleted = 53`：当前 frame 至少
 
 ## GPUI 行为
 
-窗口标题显示 `IssacOnlineSync 1.0.2`。单实例互斥量保持 `Local\IssacOnlineSync.Gui`，防止重复扫描器。
+窗口标题显示 `IssacOnlineSync 1.0.3`。单实例互斥量保持 `Local\IssacOnlineSync.Gui`，防止重复扫描器。
 
 界面展示：
 
@@ -198,7 +198,7 @@ T0 调查构建新增 `SyncOriginalDispatchCompleted = 53`：当前 frame 至少
 - 最近错误与日志路径。
 - 日志导出按钮及导出进度、成功或失败状态。
 
-界面不提供 DLL 浏览、手工 port、Start、Send、payload 或 roster 编辑。DLL、Helper 和主程序必须来自同一 `out/1.0.2/<Configuration>` 目录。
+界面不提供 DLL 浏览、手工 port、Start、Send、payload 或 roster 编辑。DLL、Helper 和主程序必须来自同一 `out/1.0.3/<Configuration>` 目录。
 
 注入成功时发送 Windows 通知；tag 包含 PID 与 creation time，避免 PID 复用覆盖错误通知。最小化隐藏窗口，关闭按钮不等于安全卸载；显式退出时停止扫描器并释放后台任务。
 
@@ -219,7 +219,7 @@ IssacOnlineSync.exe --analyze-desync-root <directory> [--sync-log-dir <directory
 
 ## 构建与交付
 
-`online-sync/build.ps1` 从根 `VERSION` 读取产品版本，校验三个 Cargo package 后分别构建 x86_64 主程序和 i686 Helper。所有路径必须位于 `out/1.0.2`，清理逻辑只允许操作该版本输出根内的精确文件。
+`online-sync/build.ps1` 从根 `VERSION` 读取产品版本，校验三个 Cargo package 后分别构建 x86_64 主程序和 i686 Helper。所有路径必须位于 `out/1.0.3`，清理逻辑只允许操作该版本输出根内的精确文件。
 
 完整 solution：
 

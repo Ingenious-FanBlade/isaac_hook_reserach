@@ -1,7 +1,7 @@
 # K to Treasure Room
 
 Install this exact directory on **all 2–4 peers**, enable the Mod everywhere,
-deploy the same Isaac Sync 1.0.2 build, and wait until Isaac Sync becomes `ACTIVE`.
+deploy the same Isaac Sync 1.0.3 build, and wait until Isaac Sync becomes `ACTIVE`.
 Pressing `K` on either peer queues one deterministic operation. At its target
 frame, both games validate the supplied room index and teleport every local
 co-op player to the Treasure Room.

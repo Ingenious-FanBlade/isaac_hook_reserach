@@ -17,7 +17,9 @@ use windows::Win32::System::Memory::{
 };
 use windows::core::PCWSTR;
 
-use crate::{NativeErrorCode, TypedPayload, TypedPayloadError};
+use crate::{
+    IPC_MAPPING_PREFIX, NativeErrorCode, PRODUCT_VERSION, TypedPayload, TypedPayloadError,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct IpcLayout;
@@ -29,8 +31,7 @@ impl IpcLayout {
     pub const EVENT_CAPACITY: i64 = 8_192;
     pub const EVENT_OFFSET: usize = 1_120;
     pub const EVENT_SIZE: usize = 240;
-    pub const MAPPING_PREFIX: &'static str =
-        concat!(r"Local\IsaacSync.", env!("CARGO_PKG_VERSION"), ".");
+    pub const MAPPING_PREFIX: &'static str = IPC_MAPPING_PREFIX;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -542,7 +543,7 @@ impl IpcMapping {
         std::fs::create_dir_all(log_directory)?;
         let name = format!(
             "isaac-sync-{}-{}-{}.jsonl",
-            env!("CARGO_PKG_VERSION"),
+            PRODUCT_VERSION,
             self.process_id,
             Local::now().format("%Y%m%d-%H%M%S-%3f")
         );
@@ -812,7 +813,10 @@ mod tests {
         assert_eq!(IpcLayout::EVENT_OFFSET, 1_120);
         assert_eq!(IpcLayout::EVENT_SIZE, 240);
         assert_eq!(IpcLayout::EVENT_CAPACITY, 8_192);
-        assert_eq!(IpcLayout::MAPPING_PREFIX, r"Local\IsaacSync.1.0.2.");
+        assert_eq!(
+            IpcLayout::MAPPING_PREFIX,
+            concat!(r"Local\IsaacSync.", env!("CARGO_PKG_VERSION"), ".")
+        );
         let pid = std::process::id().wrapping_add(50_000);
         let mapping = IpcMapping::create(pid).unwrap();
         let snapshot = mapping.read_snapshot().unwrap();

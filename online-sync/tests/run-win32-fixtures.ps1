@@ -78,7 +78,7 @@ function Start-Host {
 }
 
 function Open-And-Check-Mapping([int]$TargetPid) {
-    $name = "Local\IsaacSync.1.0.2.$TargetPid"
+    $name = "Local\IsaacSync.$productVersion.$TargetPid"
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     while ([DateTime]::UtcNow -lt $deadline) {
         try {
@@ -98,7 +98,7 @@ function Open-And-Check-Mapping([int]$TargetPid) {
                     $accessor.ReadUInt32(1120 + 96) -ne 2 -or
                     $accessor.ReadUInt32(1120 + 100) -ne 0 -or
                     $accessor.ReadUInt64(1120 + 104) -ne 0x3FF8000000000000) {
-                    throw 'fixture 1.0.2 typed event 不匹配。'
+                    throw "fixture $productVersion typed event 不匹配。"
                 }
             } finally {
                 $accessor.Dispose()
@@ -113,7 +113,8 @@ function Open-And-Check-Mapping([int]$TargetPid) {
 
 function Assert-MappingMissing([int]$TargetPid) {
     try {
-        $mapping = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Local\IsaacSync.1.0.2.$TargetPid")
+        $mapping = [System.IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting(
+            "Local\IsaacSync.$productVersion.$TargetPid")
         $mapping.Dispose()
         throw "mapping 仍存在：$TargetPid"
     } catch [System.IO.FileNotFoundException] {
@@ -146,7 +147,7 @@ try {
     try {
         if ($foreignAccessor.ReadUInt32(0) -ne 0x58465349 -or
             $foreignAccessor.ReadUInt32(4) -ne 99) {
-            throw '1.0.2 注入错误修改了异构 mapping。'
+            throw "$productVersion 注入错误修改了异构 mapping。"
         }
     } finally {
         $foreignAccessor.Dispose()
@@ -172,7 +173,7 @@ try {
     $second.WaitForExit()
     Assert-MappingMissing $first.Id
     Assert-MappingMissing $second.Id
-    Write-Output 'PASS: Helper 1.0.2 LoadLibrary/typed mapping/foreign isolation/shutdown/multi-host cleanup.'
+    Write-Output "PASS: Helper $productVersion LoadLibrary/typed mapping/foreign isolation/shutdown/multi-host cleanup."
 } finally {
     if ($null -ne $foreignMapping) {
         $foreignMapping.Dispose()

@@ -7,7 +7,7 @@
 为便于查阅，当前结论按主题拆分为以下文档：
 
 - [online-input-delay.md](online-input-delay.md)：`onlineInputDelay`、输入帧队列与 lockstep 推进链。
-- [custom-sync-design.md](custom-sync-design.md)：Isaac Sync 1.0.2 的正式协议、数据模型、IPC 与验收契约。
+- [custom-sync-design.md](custom-sync-design.md)：Isaac Sync 1.0.3 的正式协议、数据模型、IPC 与验收契约。
 - [issac-online-sync-design.md](issac-online-sync-design.md)：Rust/GPUI 自动注入器、x86 Helper、后台监控与 Windows 通知设计。
 - [isaac-sync-lua-api.md](isaac-sync-lua-api.md)：面向 Mod 作者的正式 Lua API 参考。
 - [custom-sync-runtime-analysis.md](custom-sync-runtime-analysis.md)：当前运行实例的 RVA、Steam/EOS 后端证据和动态验收条件。

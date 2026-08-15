@@ -7,6 +7,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $workspace = [System.IO.Path]::GetFullPath($PSScriptRoot)
 $repository = [System.IO.Path]::GetFullPath((Join-Path $workspace '..'))
+$versionTool = [System.IO.Path]::GetFullPath(
+    (Join-Path $repository 'tools\set-product-version.ps1'))
+& $versionTool -Check
 $versionFile = [System.IO.Path]::GetFullPath((Join-Path $repository 'VERSION'))
 if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
     throw "缺少版本文件：$versionFile"

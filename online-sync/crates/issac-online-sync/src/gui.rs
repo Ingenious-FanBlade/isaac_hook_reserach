@@ -9,7 +9,10 @@ use gpui::{
     prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
-use issac_online_sync_core::{IpcEventRecord, IpcLayout, IpcSnapshot, PayloadKind, ProcessKey};
+use issac_online_sync_core::{
+    APPLICATION_TITLE, IpcEventRecord, IpcLayout, IpcSnapshot, PRODUCT_VERSION, PayloadKind,
+    ProcessKey,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::HWND;
 
@@ -17,7 +20,7 @@ use crate::online_mod::{self, EnableOutcome, PatchState};
 use crate::supervisor::{ModelSnapshot, Supervisor, TargetView};
 use crate::{log_export, win32};
 
-const TITLE: &str = concat!("IssacOnlineSync ", env!("CARGO_PKG_VERSION"));
+const TITLE: &str = APPLICATION_TITLE;
 const NOTIFICATION_PREFIX: &str = "issac-online-sync-injected-";
 const WINDOW_WIDTH: f32 = 960.0;
 const WINDOW_HEIGHT: f32 = 720.0;
@@ -458,13 +461,9 @@ fn render_empty_state() -> Div {
                         .text_xl()
                         .child("等待 isaac-ng.exe"),
                 )
-                .child(
-                    div()
-                        .mt_2()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child("启动游戏后自动注入 1.0.2 Native DLL，并记录 typed JSONL。"),
-                ),
+                .child(div().mt_2().text_sm().text_color(rgb(MUTED)).child(format!(
+                    "启动游戏后自动注入 {PRODUCT_VERSION} Native DLL，并记录 typed JSONL。"
+                ))),
         )
 }
 
@@ -697,7 +696,7 @@ fn metric(label: &'static str, value: String) -> Div {
 
 fn render_snapshot_panel(snapshot: Option<&IpcSnapshot>) -> Div {
     let text = snapshot.map_or_else(
-        || "尚无 snapshot。连接 1.0.2 IPC 后显示完整字段。".to_owned(),
+        || format!("尚无 snapshot。连接 {PRODUCT_VERSION} IPC 后显示完整字段。"),
         |snapshot| format!("{snapshot:#?}"),
     );
     panel("SNAPSHOT", "ABI 5 shared state").child(

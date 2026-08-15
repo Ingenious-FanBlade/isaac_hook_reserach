@@ -1,32 +1,32 @@
-# Isaac Sync 1.0.2 正式同步设计
+# Isaac Sync 1.0.3 正式同步设计
 
 ## 文档状态
 
-本文是 Isaac Sync 1.0.2 的权威产品契约，覆盖 Native、wire protocol、Lua API、IPC、`IssacOnlineSync`、日志和验收规则。实现与本文冲突时，以当前代码中的 fail-closed 安全边界和本文列出的固定常量为准。
+本文是 Isaac Sync 1.0.3 的权威产品契约，覆盖 Native、wire protocol、Lua API、IPC、`IssacOnlineSync`、日志和验收规则。实现与本文冲突时，以当前代码中的 fail-closed 安全边界和本文列出的固定常量为准。
 
-1.0.2 的功能基线是：Steam 2–4 peer full mesh、确定性 frame operation、`Int32`/`Float64` typed payload、由 `syncId` 派生的 port、冻结玩家映射、IPC ABI 5 和 group analyzer。
+1.0.3 的功能基线是：Steam 2–4 peer full mesh、确定性 frame operation、`Int32`/`Float64` typed payload、由 `syncId` 派生的 port、冻结玩家映射、IPC ABI 5、group analyzer，以及 Lua VM 重建后的安全退役与重新绑定。
 
-Lua VM 重建后的自动恢复已在 [1.0.3 Lua State 生命周期设计](lua-state-lifecycle-design.md) 中规划。该文档当前为 Proposed，不代表 1.0.2 已实现此能力，也不修改本文的 1.0.2 产品身份、协议或发布门禁。
+Lua VM 生命周期以 [1.0.3 Lua State 生命周期契约](lua-state-lifecycle-design.md) 为准：`lua_close` 是 state-scoped 资源的权威退役边界，新 VM 在首个可信 simulation callback 前重新获得 `Isaac.Sync`，但不会热接续旧 ACTIVE session。
 
 ## 支持矩阵与正式身份
 
-| 项目 | 1.0.2 契约 |
+| 项目 | 1.0.3 契约 |
 | --- | --- |
-| 产品版本 | 根目录 `VERSION`，值为 `1.0.2` |
+| 产品版本 | 根目录 `VERSION`，值为 `1.0.3` |
 | Native | `IsaacSync.Native.dll`，Win32/x86 |
 | 注入器 | `IssacOnlineSync.exe`，x86_64 |
 | Helper | `IssacOnlineSync.Helper.x86.exe`，i686 |
-| 输出 | `out/1.0.2/<Configuration>` |
+| 输出 | `out/1.0.3/<Configuration>` |
 | 网络后端 | backend `2` / `SteamNetworking006` |
 | topology | 2–4 peer full mesh；slot 0 只协调握手，不中继 frame batch |
 | wire | magic `ISCS`，protocol `5`，channel `0xFD` |
-| IPC | magic `IS10`，ABI `5`，`Local\\IsaacSync.1.0.2.<pid>` |
-| 日志 | `isaac-sync-1.0.2-<pid>-<timestamp>.jsonl` |
+| IPC | magic `IS10`，ABI `5`，`Local\\IsaacSync.1.0.3.<pid>` |
+| 日志 | `isaac-sync-1.0.3-<pid>-<timestamp>.jsonl` |
 | Lua | `Isaac.Sync` 七项 API |
 
-构建 fingerprint 纳入产品标识 `IsaacSync-1.0.2`、protocol、IPC ABI、channel、operation 大小、payload kind mask、最大 packet、最大 peer 数、topology、capability mask、Hook RVA 与目标镜像 `.text`。任何 endpoint 的 fingerprint、manifest、roster 或 capability 不一致都必须在 ACTIVE 前失败。
+构建 fingerprint 纳入产品标识 `IsaacSync-1.0.3`、protocol、IPC ABI、channel、operation 大小、payload kind mask、最大 packet、最大 peer 数、topology、capability mask、Hook RVA 与目标镜像 `.text`。任何 endpoint 的 fingerprint、manifest、roster 或 capability 不一致都必须在 ACTIVE 前失败。
 
-1.0.2 不与任何预发布产品身份协商或降级。protocol 1–4 的 golden vectors只用于验证生产 decoder 能稳定拒绝旧 packet。
+1.0.3 不与任何旧版或预发布产品身份协商或降级。protocol 1–4 的 golden vectors只用于验证生产 decoder 能稳定拒绝旧 packet。
 
 ## 传输、roster 与 Hook 时序
 
@@ -37,7 +37,7 @@ Lua VM 重建后的自动恢复已在 [1.0.3 Lua State 生命周期设计](lua-s
 - 每条有向 peer 链路独立维护 sequence、ACK/重试和 session tombstone。迟到的旧 session packet 只能丢弃，不能重新激活会话。
 - sidecar 接收和确定性分发发生在 `RVA 0x5110AB` 原调用之前：原版 frame 输入已应用、ready gate 已通过、`onlineFrame` 尚未递增。Lua 和游戏对象只允许在主线程访问。
 
-Steam 虚表、关键 callsite、目标镜像或 Lua export 不匹配时不安装半套 Hook。第三方 Hook 链、EOS backend、多本地玩家和动态 roster 不属于 1.0.2 支持范围。
+Steam 虚表、关键 callsite、目标镜像或 Lua export 不匹配时不安装半套 Hook。第三方 Hook 链、EOS backend、多本地玩家和动态 roster 不属于 1.0.3 支持范围。
 
 ## `syncId`、派生 port 与 manifest
 
@@ -96,9 +96,9 @@ NaN、Infinity、非规范负零、未知 kind 和不规范高位必须在入队
 
 正式 hash domain 固定为：
 
-- `IsaacSync/1.0.2/handshake-v5`
-- `IsaacSync/1.0.2/roster-v5`
-- `IsaacSync/1.0.2/peer-token`
+- `IsaacSync/1.0.3/handshake-v5`
+- `IsaacSync/1.0.3/roster-v5`
+- `IsaacSync/1.0.3/peer-token`
 
 握手覆盖 session、排序 Steam roster、玩家顺序映射、build hash、manifest hash、activation frame、lead frames、batch 上限、capability、peer 上限和 topology。
 
@@ -135,7 +135,7 @@ target = max(onlineFrame + leadFrames, nextUnsealedFrame, queueCursor)
 ```text
 magic          = 0x30315349  // "IS10"
 abi            = 5
-mappingPrefix  = "Local\\IsaacSync.1.0.2."
+mappingPrefix  = "Local\\IsaacSync.1.0.3."
 mappingSize    = 1,967,200
 eventOffset    = 1,120
 eventSize      = 240
@@ -160,17 +160,17 @@ typed smoke 每个 session 首次 ACTIVE 时故意发送 NaN、正 Infinity 和�
 
 ## 构建、测试与发布门禁
 
-- 根 `VERSION`、Cargo workspace package version、MSBuild 输出和运行时产品身份必须一致。
-- Debug/Release Win32 solution 构建只能写入 `out/1.0.2`。
+- 根 `VERSION` 是产品版本唯一来源；版本工具的 `-Check` 必须确认 Cargo workspace、本地 lock 条目、MSBuild 输出和运行时产品身份一致。
+- Debug/Release Win32 solution 构建只能写入 `out/1.0.3`。
 - Native.Tests 覆盖 protocol 1–4 拒绝、protocol 5 golden vectors、typed payload、manifest/port、2/3/4 endpoint、frame queue、session 和 IPC ABI。
 - Rust 执行 fmt、x64/i686 clippy、core/main/helper tests、`--self-test` 和 Win32 fixture。
 - fixture 必须验证真实 LoadLibrary/unload、`IS10` mapping、typed event、异构 mapping 隔离和多 host 清理。
 - 发布前在真实 Steam 2/3/4 peer 上运行相同 Release DLL、注入器、Helper 和 smoke Mod，覆盖延迟、成员退出、新局重建和完整 group analyzer。
 
-不在 1.0.2 范围内：EOS、动态 roster、单 peer 多本地玩家、RPC、字符串/table/blob payload、同 sender/frame 多 operation、热升级或跨产品身份协商。
+不在 1.0.3 范围内：EOS、动态 roster、单 peer 多本地玩家、RPC、字符串/table/blob payload、同 sender/frame 多 operation、热升级或跨产品身份协商。
 
-## 1.0.3 Lua State 生命周期附录（Proposed）
+## 1.0.3 Lua State 生命周期契约
 
-1.0.2 在观察到新的 `lua_State*` 后等待旧 state 再次进入 simulation `lua_pcallk` 才清理 registry refs；旧 VM 已经由游戏关闭时，这个条件不可达，会使新 VM无法重新绑定 `Isaac.Sync`。1.0.3 的拟议修复以 `lua_close` 为权威退役边界，以 `LUA_RIDX_MAINTHREAD` canonical root 和单调 generation 标识 VM，在新 state 的首个可信 callback 前重新注册 API。
+1.0.2 在观察到新的 `lua_State*` 后等待旧 state 再次进入 simulation `lua_pcallk` 才清理 registry refs；旧 VM 已经由游戏关闭时，这个条件不可达，会使新 VM无法重新绑定 `Isaac.Sync`。1.0.3 以 `lua_close` 为权威退役边界，以 `LUA_RIDX_MAINTHREAD` canonical root 和单调 generation 标识 VM，在新 state 的首个可信 callback 前重新注册 API。
 
-完整状态机、ACTIVE reset 的 ABORT 语义、IPC 事件复用、Hook 安装/卸载顺序以及验收矩阵见 [Lua State 生命周期设计](lua-state-lifecycle-design.md)。实现和发布门禁完成前，本附录不覆盖本文任何 1.0.2 契约。
+完整状态机、ACTIVE reset 的 ABORT 语义、IPC 事件复用、Hook 安装/卸载顺序以及验收矩阵见 [Lua State 生命周期契约](lua-state-lifecycle-design.md)。该契约已纳入 1.0.3 正式基线；wire protocol 5、IPC ABI 5、`IpcEventV5` 布局和七项 Lua API 保持不变。

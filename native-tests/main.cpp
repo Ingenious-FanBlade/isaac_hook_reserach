@@ -682,8 +682,8 @@ void TestHashesManifestRosterAndTokens() {
     Hash256 roster_hash{};
     CHECK(ComputeRosterHash(ids.data(), identity_slots.data(), 3, roster_hash));
     static constexpr std::uint8_t expected_roster[32] = {
-        0x69,0x27,0x82,0xEE,0x3D,0x58,0x11,0x3E,0xC7,0x2F,0xD9,0xCD,0x0C,0x79,0xA7,0x82,
-        0xF8,0xA3,0x82,0x77,0xE7,0x6C,0xE7,0x0E,0x61,0xAC,0x3C,0x04,0xC4,0xDC,0xF0,0xC3,
+        0x65,0x6F,0xC5,0x0A,0xB2,0xF8,0x62,0x5A,0x48,0x52,0xC2,0xCC,0xB4,0x5D,0x71,0xE3,
+        0xD8,0x45,0x73,0xC5,0xAC,0x59,0x2A,0x25,0x1C,0x32,0x29,0x56,0xB4,0x2E,0x10,0x35,
     };
     CHECK(std::memcmp(roster_hash.data(), expected_roster, sizeof(expected_roster)) == 0);
     const std::array<std::uint16_t, 3> reversed_slots{{1, 0, 2}};
@@ -1284,7 +1284,8 @@ void TestIpcV5Contract() {
           event.payload_bits == 0);
     wchar_t mapping[64]{};
     BuildIpcMappingName(1234, mapping);
-    CHECK(std::wstring(mapping) == L"Local\\IsaacSync.1.0.2.1234");
+    CHECK(std::wstring(mapping) ==
+          L"Local\\IsaacSync." ISAAC_SYNC_WIDEN(ISAAC_SYNC_PRODUCT_VERSION) L".1234");
     CHECK(std::string(runtime::kImplementationRevision) ==
           "typed-payload-derived-port-v5-lua-generation-r2");
     CHECK(HashText(runtime::kImplementationRevision) !=
@@ -1310,7 +1311,7 @@ int main() {
     TestLifecycleControlPackets();
     TestMeshTransportAndTombstone();
     TestIpcV5Contract();
-    std::cout << "Isaac Sync 1.0.2 native tests passed\n"
+    std::cout << "Isaac Sync " << kProductVersion << " native tests passed\n"
               << "  protocol=" << kProtocolVersion << ", maxPeers=" << kMaximumPeerCount << "\n"
               << "  SidecarHeaderV1=" << sizeof(SidecarHeaderV1) << " bytes\n"
               << "  CustomFrameOpV2=" << sizeof(CustomFrameOpV2) << " bytes\n"

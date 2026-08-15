@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use issac_online_sync_core::{
     DesyncAnalyzeOptions, GoodTripTraceAnalyzeOptions, GroupAnalyzeOptions, HelperRequest,
-    IpcLayout, IpcMapping, TestCommandResult, analyze_desync, analyze_desync_root,
+    IpcLayout, IpcMapping, PRODUCT_VERSION, TestCommandResult, analyze_desync, analyze_desync_root,
     analyze_goodtrip_trace, analyze_group, analyze_group_with_options, analyze_pair,
     write_synthetic_passing_group,
 };
@@ -410,7 +410,7 @@ fn self_test() -> i32 {
         Ok(()) => {
             println!(
                 "PASS: IssacOnlineSync {}/x64/protocol 5/IPC ABI 5/IS10/typed event ring/analyzer/i686 Helper selfTest。",
-                env!("CARGO_PKG_VERSION")
+                PRODUCT_VERSION
             );
             0
         }

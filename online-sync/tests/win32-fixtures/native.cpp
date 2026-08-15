@@ -5,6 +5,9 @@
 #include <cstring>
 
 namespace {
+#define ISAAC_SYNC_WIDEN_IMPL(value) L##value
+#define ISAAC_SYNC_WIDEN(value) ISAAC_SYNC_WIDEN_IMPL(value)
+
 constexpr std::uint32_t kMagic = 0x30315349;
 constexpr std::uint32_t kAbi = 5;
 constexpr std::uint32_t kSharedSize = 1967200;
@@ -26,7 +29,9 @@ void CloseMapping() {
 
 bool PublishMapping() {
     wchar_t name[96]{};
-    if (swprintf_s(name, L"Local\\IsaacSync.1.0.2.%lu", GetCurrentProcessId()) < 0) {
+    if (swprintf_s(name,
+                   L"Local\\IsaacSync." ISAAC_SYNC_WIDEN(ISAAC_SYNC_PRODUCT_VERSION) L".%lu",
+                   GetCurrentProcessId()) < 0) {
         return false;
     }
     g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, kSharedSize, name);

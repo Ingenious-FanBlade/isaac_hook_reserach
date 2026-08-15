@@ -1,8 +1,8 @@
-# Isaac Sync 1.0.2 Lua API 参考
+# Isaac Sync 1.0.3 Lua API 参考
 
 ## 使用前提
 
-所有 2–4 个 endpoint 必须同时部署字节相同的 `IsaacSync.Native.dll`、`IssacOnlineSync.exe`、x86 Helper 和 Mod 文件。1.0.2 使用 wire protocol 5、IPC ABI 5、派生 port 和 `Int32`/`Float64` typed payload。
+所有 2–4 个 endpoint 必须同时部署字节相同的 `IsaacSync.Native.dll`、`IssacOnlineSync.exe`、x86 Helper 和 Mod 文件。1.0.3 使用 wire protocol 5、IPC ABI 5、派生 port 和 `Int32`/`Float64` typed payload。
 
 Mod 必须在 simulation callback 中等待 `Isaac.Sync` 可用，再完成注册和启动。所有 endpoint 必须形成相同的 canonical manifest；任一构建、roster、玩家映射、capability 或 manifest 不一致都会 fail closed。
 
@@ -191,10 +191,10 @@ mod:AddCallback(ModCallbacks.MC_POST_UPDATE, mod.PostUpdate)
 
 ## 日志与组分析
 
-日志文件名为 `isaac-sync-1.0.2-<pid>-<timestamp>.jsonl`。typed operation 同时记录 `payloadKind`、可读 `payloadValue` 和精确 `payloadBits`。
+日志文件名为 `isaac-sync-1.0.3-<pid>-<timestamp>.jsonl`。typed operation 同时记录 `payloadKind`、可读 `payloadValue` 和精确 `payloadBits`。
 
 ```powershell
-& .\out\1.0.2\Release\IssacOnlineSync.exe `
+& .\out\1.0.3\Release\IssacOnlineSync.exe `
     --analyze-group .\peerA.jsonl .\peerB.jsonl
 ```
 

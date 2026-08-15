@@ -35,7 +35,7 @@ Deploy the same overlay and Isaac Sync build on both endpoints. Preserve the res
 3. Save each endpoint's Sync JSONL and game/session log, then run:
 
 ```powershell
-& .\out\1.0.2\Release\IssacOnlineSync.exe `
+& .\out\1.0.3\Release\IssacOnlineSync.exe `
   --analyze-goodtrip-trace "<syncA.jsonl>" "<gameA.log>" `
   "<syncB.jsonl>" "<gameB.log>" `
   --session <decimal-u64> --through-frame <decimal-u32>

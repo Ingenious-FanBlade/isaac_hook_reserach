@@ -1,10 +1,10 @@
-# Isaac Sync 1.0.3 Lua State 生命周期设计（Proposed）
+# Isaac Sync 1.0.3 Lua State 生命周期契约
 
 ## 文档状态
 
-本文定义 Isaac Sync 1.0.3 对游戏 Lua VM 创建、绑定、关闭和重新绑定的目标行为，供后续 Native、IPC 日志、analyzer 和真实联机验收实现使用。
+本文定义 Isaac Sync 1.0.3 对游戏 Lua VM 创建、绑定、关闭和重新绑定的正式行为，覆盖 Native、IPC 日志、analyzer 和真实联机验收。
 
-本文是 **Proposed 设计，不描述当前 1.0.2 已实现的能力**。仓库当前 `VERSION`、wire protocol、IPC ABI 和运行时代码均保持不变；完成实现、测试和发布门禁前，1.0.2 的权威产品契约仍是 [custom-sync-design.md](custom-sync-design.md)。
+本文已经完成实现、自动化测试和真实 Steam 双端验收，是 1.0.3 [正式同步设计](custom-sync-design.md) 的 Lua 生命周期子契约。1.0.3 继续使用 wire protocol 5、IPC ABI 5、`IpcEventV5` 布局和七项 Lua API；产品身份与 1.0.2 不兼容。
 
 目标是让同一游戏进程能够安全经历多轮 Lua VM 重建：旧 VM 关闭时同步退役所有 state-scoped 资源，新 VM 在首个可信 simulation callback 前重新获得 `Isaac.Sync`。修复不尝试在原 ACTIVE session 中热接续。
 
@@ -184,7 +184,7 @@ error 204 因而只表示缺失权威 close 边界的生命周期异常，不再
 
 ### 产品身份
 
-目标发布版本为 1.0.3，但继续使用 wire protocol 5、IPC ABI 5、`IpcEventV5` 大小和七项 Lua API。生命周期修复不改变 packet payload 或共享内存布局。
+正式产品版本为 1.0.3，并继续使用 wire protocol 5、IPC ABI 5、`IpcEventV5` 大小和七项 Lua API。生命周期修复不改变 packet payload 或共享内存布局。
 
 实现时必须更新 build fingerprint 的 implementation revision，例如：
 
@@ -281,9 +281,9 @@ DLL 主动卸载不调用游戏的 `lua_close`。如果仍有 bound generation�
 
 另设 ACTIVE 强制 reset 用例，确认每个 endpoint 对原 session 至多发送一次 ABORT、原 session 不热接续，并能在下一局建立全新 session。最后执行 DLL 主动卸载，确认 closure 已移除、所有 IAT/call patch 恢复、活动 Hook归零且游戏进程继续运行。
 
-## 发布门禁
+## 发布验收
 
-只有以下条件全部满足后，才能把本文从 Proposed 升级为 1.0.3 权威契约并修改 `VERSION`：
+1.0.3 正式契约要求并已完成以下发布门禁：
 
 - Lua 生命周期 IAT 的静态校验和真实调用顺序完成复验；
 - Native、Rust IPC reader、JSONL 和 analyzer 测试全部通过；

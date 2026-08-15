@@ -9,6 +9,7 @@ pub mod ipc;
 pub mod payload;
 pub mod pe;
 pub mod state;
+pub mod version;
 
 #[doc(hidden)]
 pub use analyzer::write_synthetic_passing_group;
@@ -45,3 +46,4 @@ pub use state::{
     DiscoveredProcess, ProcessKey, ReconcileAction, Reconciler, TargetFailure, TargetRecord,
     TargetState, retry_delay,
 };
+pub use version::{APPLICATION_TITLE, IPC_MAPPING_PREFIX, PRODUCT_VERSION};
