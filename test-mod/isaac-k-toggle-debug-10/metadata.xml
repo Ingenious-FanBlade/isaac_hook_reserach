@@ -1,0 +1,6 @@
+<metadata>
+  <name>K Toggle Debug 10</name>
+  <directory>isaac-k-toggle-debug-10</directory>
+  <id>dev.isaacsync.k-toggle-debug-10</id>
+  <description>Press K to synchronously enable or disable debug 10 on every peer.</description>
+</metadata>

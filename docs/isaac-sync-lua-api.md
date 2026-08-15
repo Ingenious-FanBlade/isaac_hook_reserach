@@ -204,3 +204,4 @@ analyzer 需要同一 session 的 2–4 份完整日志，并验证 roster、slo
 
 - `test-mod/isaac-sync-typed-payload-smoke`
 - `test-mod/isaac-k-to-treasure-room`
+- `test-mod/isaac-k-toggle-debug-10`

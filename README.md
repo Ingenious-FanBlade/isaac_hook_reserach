@@ -1,6 +1,6 @@
 # Isaac Sync 1.0.3
 
-Isaac Sync 为《以撒的结合：忏悔》提供确定性的 2–4 人自定义同步操作。正式版包含 Win32 Native DLL、Rust/GPUI 自动注入器、x86 Helper、JSONL group analyzer、Native.Tests 和两个示例 Mod。
+Isaac Sync 为《以撒的结合：忏悔》提供确定性的 2–4 人自定义同步操作。正式版包含 Win32 Native DLL、Rust/GPUI 自动注入器、x86 Helper、JSONL group analyzer、Native.Tests 和三个示例 Mod。
 
 产品版本由根目录 [VERSION](VERSION) 统一声明。当前版本为 `1.0.3`，后续迭代使用语义化版本，不再使用里程碑编号。使用 `pwsh .\tools\set-product-version.ps1 -Version <version>` 更新版本，使用 `-Check` 验证 Cargo 镜像与根版本一致。
 
@@ -99,7 +99,7 @@ Isaac.Sync.Send(port, opcode, payload)          -- targetFrame | nil, error
 
 `Start` 保持无参与幂等，但第一次成功调用只记录 Start 意图，不在 Mod 回调中立即冻结 manifest。Native 会在包含该调用的完整 simulation Lua callback 成功返回后统一冻结；同一 callback sweep 中后执行的其它 Mod 仍可以 `Register`，并自动进入最终 canonical manifest。callback 返回错误时保持收集状态，等待下一次成功边界。manifest 真正冻结后的晚到注册仍返回 `manifest frozen`。
 
-测试 Mod 位于 `test-mod/isaac-sync-typed-payload-smoke`，固定 sync ID 为 `dev.isaacsync.typed-payload-smoke`，派生 port 为 `43000`。`test-mod/isaac-k-to-treasure-room` 展示了如何保存 `Register` 返回的 port 并发送确定性操作。
+测试 Mod 位于 `test-mod/isaac-sync-typed-payload-smoke`，固定 sync ID 为 `dev.isaacsync.typed-payload-smoke`，派生 port 为 `43000`。`test-mod/isaac-k-to-treasure-room` 展示了如何保存 `Register` 返回的 port 并发送确定性操作；`test-mod/isaac-k-toggle-debug-10` 展示了如何用 K 键把显式的 debug 10 目标状态同步给所有 endpoint，并在左上角显示当前状态。
 
 ## 正式身份
 
